@@ -178,8 +178,9 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-The tests need the VardeFM sources next to this folder (`../vardeFM`), for its `sim-pair`
-simulator. The program itself depends only on the modem's TCP interface.
+The tests build VardeFM (fetched from GitHub at the tag in `Cargo.toml`) for its `sim-pair`
+simulator; on Linux that needs the ALSA headers (`libasound2-dev`). The program itself
+depends only on the modem's TCP interface.
 
 - `src/node.rs`: the whole protocol as a state machine, with no sockets or clock.
 - `src/net.rs`: the TCP server for the program and the client of the modem.

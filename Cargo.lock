@@ -1114,6 +1114,7 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 [[package]]
 name = "vardefm-audio"
 version = "0.3.3"
+source = "git+https://github.com/notepid/vardeFM?tag=v0.3.3#a0210490ec5c14617a7e159f0465aaa8873df088"
 dependencies = [
  "cpal",
 ]
@@ -1121,6 +1122,7 @@ dependencies = [
 [[package]]
 name = "vardefm-dsp"
 version = "0.3.3"
+source = "git+https://github.com/notepid/vardeFM?tag=v0.3.3#a0210490ec5c14617a7e159f0465aaa8873df088"
 dependencies = [
  "num-complex",
  "rustfft",
@@ -1129,6 +1131,7 @@ dependencies = [
 [[package]]
 name = "vardefm-engine"
 version = "0.3.3"
+source = "git+https://github.com/notepid/vardeFM?tag=v0.3.3#a0210490ec5c14617a7e159f0465aaa8873df088"
 dependencies = [
  "vardefm-dsp",
  "vardefm-link",
@@ -1138,6 +1141,7 @@ dependencies = [
 [[package]]
 name = "vardefm-fec"
 version = "0.3.3"
+source = "git+https://github.com/notepid/vardeFM?tag=v0.3.3#a0210490ec5c14617a7e159f0465aaa8873df088"
 dependencies = [
  "vardefm-dsp",
 ]
@@ -1145,6 +1149,7 @@ dependencies = [
 [[package]]
 name = "vardefm-link"
 version = "0.3.3"
+source = "git+https://github.com/notepid/vardeFM?tag=v0.3.3#a0210490ec5c14617a7e159f0465aaa8873df088"
 dependencies = [
  "vardefm-dsp",
  "vardefm-modem",
@@ -1153,6 +1158,7 @@ dependencies = [
 [[package]]
 name = "vardefm-modem"
 version = "0.3.3"
+source = "git+https://github.com/notepid/vardeFM?tag=v0.3.3#a0210490ec5c14617a7e159f0465aaa8873df088"
 dependencies = [
  "vardefm-dsp",
  "vardefm-fec",
@@ -1161,6 +1167,7 @@ dependencies = [
 [[package]]
 name = "vardefm-ptt"
 version = "0.3.3"
+source = "git+https://github.com/notepid/vardeFM?tag=v0.3.3#a0210490ec5c14617a7e159f0465aaa8873df088"
 dependencies = [
  "gpiocdev",
  "hidapi",
@@ -1170,6 +1177,7 @@ dependencies = [
 [[package]]
 name = "vardefm-sim"
 version = "0.3.3"
+source = "git+https://github.com/notepid/vardeFM?tag=v0.3.3#a0210490ec5c14617a7e159f0465aaa8873df088"
 dependencies = [
  "num-complex",
  "rand",
@@ -1180,6 +1188,7 @@ dependencies = [
 [[package]]
 name = "vardefm-tnc"
 version = "0.3.3"
+source = "git+https://github.com/notepid/vardeFM?tag=v0.3.3#a0210490ec5c14617a7e159f0465aaa8873df088"
 dependencies = [
  "hound",
  "vardefm-audio",

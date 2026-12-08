@@ -12,7 +12,7 @@ toml = "1"
 
 [dev-dependencies]
 # Only for tests/simpair.rs: two real VardeFM modems over a simulated FM link.
-vardefm-tnc = { path = "../vardeFM/crates/vardefm-tnc" }
+vardefm-tnc = { git = "https://github.com/notepid/vardeFM", tag = "v0.3.3" }
 
 # The modem's signal processing is far too slow unoptimised.
 [profile.dev.package."*"]
