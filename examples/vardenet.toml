@@ -1,0 +1,24 @@
+# VardeNet node configuration. Run with:  vardenet run --config vardenet.toml
+
+# This node's own call sign on the air. It must differ from the call signs the
+# Winlink program uses, so give it its own SSID.
+node = "LA2T-7"
+
+# Where the Winlink program connects (it would otherwise connect to the modem).
+# The data port is one higher. This is the default.
+listen = "127.0.0.1:8400"
+
+# The VardeFM modem's command port; its data port is one higher. This is the default.
+modem = "127.0.0.1:8300"
+
+# A net. Its name is what goes after VIA:  CONNECT LA1AAA LA2T-10 VIA LA2TNET
+# Keep it call-sign shaped (3-7 letters and digits) so any program accepts it.
+[net.LA2TNET]
+file = "la2tnet.toml"
+
+# Optional. Seconds.
+# [timers]
+# linger = 20    # a link session with nothing to carry stays open this long
+# setup = 120    # the called station must answer within this
+# stall = 300    # a hop that takes nothing for this long breaks the circuit
+# idle = 3600   # a circuit on which nothing moves for this long is broken

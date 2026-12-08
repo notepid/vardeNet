@@ -1,0 +1,19 @@
+[package]
+name = "vardenet"
+description = "VardeNet: store-and-forward network layer above the VardeFM modem"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+
+[dev-dependencies]
+# Only for tests/simpair.rs: two real VardeFM modems over a simulated FM link.
+vardefm-tnc = { path = "../vardeFM/crates/vardefm-tnc" }
+
+# The modem's signal processing is far too slow unoptimised.
+[profile.dev.package."*"]
+opt-level = 2

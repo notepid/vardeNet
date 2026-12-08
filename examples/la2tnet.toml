@@ -1,0 +1,15 @@
+# The net's map. Every node of the net uses the same file.
+
+# Nodes that hear each other, written as chains. Each node is a station running
+# VardeNet in front of its VardeFM modem.
+links = [
+  "LA1AAA-7 - LA2T-7 - LA3DDD-7",
+  "LA2T-7 - LA5XYZ-7",
+]
+
+# The call signs that programs use (Winlink Express, Pat, a gateway), and the
+# node each one sits behind.
+[stations]
+"LA1AAA"  = "LA1AAA-7"
+"LA5XYZ"  = "LA5XYZ-7"
+"LA2T-10" = "LA3DDD-7"
