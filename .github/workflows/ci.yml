@@ -39,3 +39,26 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Tests
         run: cargo test --locked
+
+  deny:
+    name: cargo-deny (${{ matrix.checks }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # A new advisory can appear on any day without a change here; keep it from
+        # blocking merges, but let a license or source problem fail the build.
+        # advisories.yml runs the advisory check weekly and fails visibly.
+        checks: [advisories, bans licenses sources]
+    continue-on-error: ${{ matrix.checks == 'advisories' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
+        with:
+          command: check ${{ matrix.checks }}
+
+  snapshot:
+    name: Build all release targets
+    uses: ./.github/workflows/build.yml
+    with:
+      version: snapshot-${{ github.run_number }}

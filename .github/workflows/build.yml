@@ -1,0 +1,135 @@
+# Builds the release archives for every platform. Called by ci.yml (snapshot
+# builds on every push) and release.yml (tagged releases).
+name: Build
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Version in the archive names, e.g. 0.2.0
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows_amd64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          # Ubuntu 22.04 (glibc 2.35): runs on Debian 12 / Raspberry Pi OS Bookworm and newer.
+          - name: linux_amd64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          # 64-bit Raspberry Pi OS (Pi 3, 4, 5, Zero 2 W), built natively on an ARM runner.
+          - name: linux_arm64
+            os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          # 32-bit Raspberry Pi OS (Pi 2, 3, 4, Zero 2 W).
+          - name: linux_armv7
+            os: ubuntu-22.04-arm
+            target: armv7-unknown-linux-gnueabihf
+            armhf: true
+            cross: true
+          # macOS 11 or newer. Apple Silicon is built natively; Intel is cross-compiled
+          # on the same runner (so it cannot run the smoke test there).
+          - name: darwin_arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: darwin_amd64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            cross: true
+    runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      # A tagged build is published, so it compiles from scratch: the cache is written
+      # by earlier runs on main and would carry over whatever they left in target/.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref_type != 'tag'
+        with:
+          key: dist-${{ matrix.target }}
+
+      # The program needs no system libraries: the VardeFM modem and its ALSA headers
+      # are for the tests only (ci.yml).
+      - name: Install armhf cross compiler
+        if: matrix.armhf
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+          echo "CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc" >> "$GITHUB_ENV"
+
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-about
+
+      # One notices file covers every target listed in about.toml.
+      - name: Third-party licenses
+        shell: bash
+        run: |
+          # Comments are stripped first, so a commented-out target does not count.
+          if ! sed 's/#.*//' about.toml | grep -q '"${{ matrix.target }}"'; then
+            echo "::error::add ${{ matrix.target }} to targets in about.toml"
+            exit 1
+          fi
+          cargo about generate --locked --fail about.hbs -o THIRD-PARTY-LICENSES.html
+
+      - name: Build
+        run: cargo build --profile dist --locked --target ${{ matrix.target }} --bin vardenet
+
+      - name: Package
+        shell: bash
+        run: |
+          dir="vardenet_${{ inputs.version }}_${{ matrix.name }}"
+          mkdir -p "dist/$dir/examples"
+          cp LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES.html README.md CHANGELOG.md "dist/$dir/"
+          cp examples/*.toml "dist/$dir/examples/"
+          cd dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "../target/${{ matrix.target }}/dist/vardenet.exe" "$dir/"
+            7z a -tzip "$dir.zip" "$dir" > /dev/null
+          else
+            cp "../target/${{ matrix.target }}/dist/vardenet" "$dir/"
+            if [ "$RUNNER_OS" = Linux ]; then
+              mkdir "$dir/systemd"
+              cp ../packaging/systemd/vardenet.service "$dir/systemd/"
+            else
+              # Apple Silicon refuses to run unsigned code; sign ad hoc (no Apple ID needed).
+              codesign --force --sign - "$dir/vardenet"
+            fi
+            tar czf "$dir.tar.gz" "$dir"
+          fi
+          ls -l
+
+      # The packaged program reads the packaged examples.
+      - name: Smoke test
+        if: '!matrix.cross'
+        shell: bash
+        run: |
+          cd dist/vardenet_*/
+          ./vardenet --version
+          ./vardenet --help > /dev/null
+          ./vardenet check --config examples/vardenet.toml
+          ./vardenet check --config examples/two-radios.toml
+          ./vardenet route LA2T-10 --from LA1AAA-7 --config examples/vardenet.toml
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vardenet_${{ matrix.name }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
