@@ -24,6 +24,31 @@ is not used, and VardeFM needs no changes.
   station can still be called directly (see [Direct calls](#direct-calls)).
 - It is a relayed live session, not a mailbox: both ends must be on the air.
 
+## Install
+
+Download the archive for your computer from the
+[releases page](https://github.com/notepid/vardeNet/releases):
+
+| Computer | Archive |
+|---|---|
+| Windows, 64-bit | `windows_amd64` |
+| Linux PC, 64-bit (`uname -m` says `x86_64`) | `linux_amd64` |
+| Raspberry Pi with 64-bit Raspberry Pi OS (`aarch64`) | `linux_arm64` |
+| Raspberry Pi with 32-bit Raspberry Pi OS (`armv7l`) | `linux_armv7` |
+| Mac with Apple Silicon | `darwin_arm64` |
+| Mac with Intel processor | `darwin_amd64` |
+
+Each archive holds the `vardenet` program, this README, the example configuration and
+the licenses. The Linux ones also hold a systemd unit (`systemd/vardenet.service`). The
+program needs nothing installed besides itself. Linux needs Debian 12 / Raspberry Pi OS
+Bookworm / Ubuntu 22.04 or newer, macOS version 11 or newer. The programs are not
+code-signed: Windows may ask before it runs one ("More info", then "Run anyway"), and
+macOS needs `xattr -d com.apple.quarantine vardenet` after a download in a browser.
+
+`checksums.txt` on the release page has the SHA-256 of every archive.
+
+Or build it from source with a Rust toolchain: `cargo build --release`.
+
 ## Set up a node
 
 1. Run the modem as before: `vardefm modem ...` (ports 8300 and 8301).
@@ -233,6 +258,24 @@ depends only on the modem's TCP interface.
 - `src/node.rs`: the whole protocol as a state machine, with no sockets or clock.
 - `src/net.rs`: the TCP server for the program and the client of each modem.
 - `tests/fakeair.rs`: stands in for the modems, so several nodes run in simulated time.
+
+### Releases
+
+Every pull request and every push to `main` builds the archives for all platforms (`.github/workflows/build.yml`); they
+are kept for a week under the run's artifacts. To publish a release:
+
+1. Set `version` in `Cargo.toml`, run `cargo build` so `Cargo.lock` follows, and move the
+   lines under `[Unreleased]` in `CHANGELOG.md` to a heading for the version.
+2. Merge that, then tag the merged commit and push the tag:
+   `git tag v0.2.0 && git push origin v0.2.0`.
+
+The tag must match the version in `Cargo.toml`. The release workflow runs the tests,
+builds the archives from scratch and publishes them with `checksums.txt`. A tag with a
+suffix (`v0.2.0-rc1`) becomes a pre-release.
+
+`cargo deny check` (licenses, sources and advisories of the dependencies) runs on every
+push, and the advisories once a week. `about.toml` and `about.hbs` produce the
+`THIRD-PARTY-LICENSES.html` of the archives.
 
 ## Licence
 

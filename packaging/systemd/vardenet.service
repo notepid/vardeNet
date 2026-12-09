@@ -1,0 +1,19 @@
+[Unit]
+Description=VardeNet node (store-and-forward network above the VardeFM modem)
+Documentation=https://github.com/notepid/vardeNet
+# Ordering only: the modem may also run on another machine, or not as a service.
+After=network.target vardefm.service
+
+[Service]
+Type=simple
+# Put vardenet.toml and the net files in /etc/vardenet, readable by everyone.
+# To use another place: systemctl edit vardenet
+ExecStart=/usr/local/bin/vardenet run --config /etc/vardenet/vardenet.toml
+Restart=on-failure
+RestartSec=3
+DynamicUser=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
