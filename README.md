@@ -264,14 +264,17 @@ depends only on the modem's TCP interface.
 Every pull request and every push to `main` builds the archives for all platforms (`.github/workflows/build.yml`); they
 are kept for a week under the run's artifacts. To publish a release:
 
-1. Set `version` in `Cargo.toml`, run `cargo build` so `Cargo.lock` follows, and move the
+1. Choose the version. A release that still works over the air with the nodes already
+   out there is a patch version (0.1.0 → 0.1.1), whatever it adds. The minor version
+   goes up (0.1.x → 0.2.0) only when old and new nodes can no longer work together.
+2. Set `version` in `Cargo.toml`, run `cargo build` so `Cargo.lock` follows, and move the
    lines under `[Unreleased]` in `CHANGELOG.md` to a heading for the version.
-2. Merge that, then tag the merged commit and push the tag:
-   `git tag v0.2.0 && git push origin v0.2.0`.
+3. Merge that, then tag the merged commit and push the tag:
+   `git tag v0.1.1 && git push origin v0.1.1`.
 
 The tag must match the version in `Cargo.toml`. The release workflow runs the tests,
 builds the archives from scratch and publishes them with `checksums.txt`. A tag with a
-suffix (`v0.2.0-rc1`) becomes a pre-release.
+suffix (`v0.1.1-rc1`) becomes a pre-release.
 
 `cargo deny check` (licenses, sources and advisories of the dependencies) runs on every
 push, and the advisories once a week. `about.toml` and `about.hbs` produce the
