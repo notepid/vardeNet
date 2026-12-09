@@ -99,6 +99,19 @@ impl Topology {
     /// passing `from` or any node in `avoid`. Equal paths: the neighbour named
     /// first in the links wins.
     pub fn next_hop(&self, from: &str, to: &str, avoid: &[String]) -> Option<&str> {
+        self.next_hop_where(from, to, avoid, |_| true)
+    }
+
+    /// As [`Self::next_hop`], among the neighbours of `from` that `usable`
+    /// accepts. A neighbour it turns down is still a node other paths may
+    /// pass, and may be `to` itself.
+    pub fn next_hop_where(
+        &self,
+        from: &str,
+        to: &str,
+        avoid: &[String],
+        usable: impl Fn(&str) -> bool,
+    ) -> Option<&str> {
         let (from, to) = (self.index(from)?, self.index(to)?);
         let closed = |i: usize| i == from || avoid.contains(&self.nodes[i]);
         if from == to || closed(to) {
@@ -117,7 +130,8 @@ impl Topology {
             }
         }
         // `min_by_key` returns the first of equal elements.
-        let best = self.adj[from].iter().copied().filter(|&j| dist[j] != usize::MAX).min_by_key(|&j| dist[j])?;
+        let open = |j: &usize| dist[*j] != usize::MAX && usable(&self.nodes[*j]);
+        let best = self.adj[from].iter().copied().filter(open).min_by_key(|&j| dist[j])?;
         Some(&self.nodes[best])
     }
 
@@ -181,6 +195,17 @@ mod tests {
         assert_eq!(t.next_hop("A1A", "D1D", &["B1B".into(), "C1C".into()]), Some("E1E"));
         assert_eq!(t.next_hop("A1A", "D1D", &["B1B".into(), "C1C".into(), "F1F".into()]), None);
         assert_eq!(t.next_hop("A1A", "D1D", &["D1D".into()]), None);
+    }
+
+    #[test]
+    fn a_first_hop_that_cannot_be_used_is_still_a_node() {
+        // A hears B and C, and they hear each other.
+        let t = topo(&["A1A - B1B", "A1A - C1C - B1B"], &[]);
+        assert_eq!(t.next_hop("A1A", "B1B", &[]), Some("B1B"));
+        // Not straight to B: through C, to B all the same.
+        assert_eq!(t.next_hop_where("A1A", "B1B", &[], |n| n != "B1B"), Some("C1C"));
+        assert_eq!(t.next_hop("A1A", "B1B", &["B1B".into()]), None);
+        assert_eq!(t.next_hop_where("A1A", "B1B", &[], |_| false), None);
     }
 
     #[test]

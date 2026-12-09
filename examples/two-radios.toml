@@ -1,0 +1,26 @@
+# A node with two radios, each on its own VardeFM modem. Run with:
+#   vardenet run --config two-radios.toml
+
+node = "LA2T-7"
+
+# The modem for direct calls (a CONNECT to a station that is in no net). It
+# alone answers to the Winlink program's own call signs, and the program gets
+# its PTT and BUSY lines. Without this line it is the first modem below.
+# (Keep this line above the first [table].)
+direct = "vhf"
+
+# One table per modem. The name is yours to choose; the nets below use it. The
+# data port is one higher than the command port, so leave a gap between modems.
+[modem.vhf]
+address = "127.0.0.1:8300"
+
+[modem.uhf]
+address = "127.0.0.1:8310"
+
+[net.LA2TNET]
+file = "la2tnet.toml"
+# This node reaches the net's neighbours on this modem ...
+modem = "vhf"
+# ... except these. The net file is the same at every node; which radio a node
+# uses for which neighbour is set here, at each node.
+neighbours = { "LA3DDD-7" = "uhf" }

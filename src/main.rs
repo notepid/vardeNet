@@ -2,7 +2,7 @@
 
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
-use vardenet::config::{self, Config};
+use vardenet::config::{self, Config, Modem, MODEM_NAME};
 use vardenet::host::norm;
 use vardenet::net::Daemon;
 use vardenet::topology::Topology;
@@ -74,6 +74,15 @@ fn route(topology: &Topology, from: &str, destination: &str) -> Result<String, S
     Ok(format!("{text}  [{hops} hop{}]", if hops == 1 { "" } else { "s" }))
 }
 
+/// "modem", with its name when the configuration names its modems.
+fn modem_label(cfg: &Config, modem: &Modem) -> String {
+    if cfg.modems.len() == 1 && modem.name == MODEM_NAME {
+        "modem".to_string()
+    } else {
+        format!("modem {}", modem.name)
+    }
+}
+
 fn main() {
     match Cli::parse().command {
         Command::Run { config, quiet } => {
@@ -83,7 +92,9 @@ fn main() {
             if !quiet {
                 println!("{}: node {}", vardenet::VERSION, cfg.node);
                 println!("program ports: {} (commands), {} (data)", daemon.cmd_addr, daemon.data_addr);
-                println!("modem: {}:{}", cfg.modem.0, cfg.modem.1);
+                for modem in &cfg.modems {
+                    println!("{}: {}:{}", modem_label(&cfg, modem), modem.host, modem.cmd_port);
+                }
             }
             daemon.wait();
         }
@@ -91,10 +102,26 @@ fn main() {
             let cfg = load(&config);
             println!("node {}", cfg.node);
             println!("program ports {}:{} and {}", cfg.listen.0, cfg.listen.1, cfg.listen.1 + 1);
-            println!("modem {}:{} and {}", cfg.modem.0, cfg.modem.1, cfg.modem_data_port);
-            for (name, topology) in &cfg.nets {
+            let several = cfg.modems.len() > 1;
+            for (m, modem) in cfg.modems.iter().enumerate() {
+                let direct = if several && m == cfg.direct { " (direct calls)" } else { "" };
+                let label = modem_label(&cfg, modem);
+                println!("{label} {}:{} and {}{direct}", modem.host, modem.cmd_port, modem.data_port);
+            }
+            for net in &cfg.nets {
+                let (name, topology) = (&net.name, &net.topology);
                 println!("\nnet {name}");
-                println!("  neighbours of this node: {}", topology.neighbours(&cfg.node).join(", "));
+                if several {
+                    println!("  neighbours of this node:");
+                    for (m, modem) in cfg.modems.iter().enumerate() {
+                        let on = cfg.neighbours_on(net, m);
+                        if !on.is_empty() {
+                            println!("    on modem {}: {}", modem.name, on.join(", "));
+                        }
+                    }
+                } else {
+                    println!("  neighbours of this node: {}", topology.neighbours(&cfg.node).join(", "));
+                }
                 println!("  nodes:");
                 for node in topology.nodes() {
                     println!("    {node}: hears {}", topology.neighbours(node).join(", "));
@@ -112,13 +139,14 @@ fn main() {
             let from = from.map_or(cfg.node.clone(), |f| norm(&f));
             let net = net.map(|n| norm(&n));
             if let Some(name) = &net {
-                if !cfg.nets.iter().any(|(n, _)| n == name) {
+                if !cfg.nets.iter().any(|n| n.name == *name) {
                     die(&format!("no net {name} in {}", config.display()));
                 }
             }
             let mut found = false;
-            for (name, topology) in cfg.nets.iter().filter(|(n, _)| net.as_ref().is_none_or(|x| x == n)) {
-                match route(topology, &from, &destination) {
+            for n in cfg.nets.iter().filter(|n| net.as_ref().is_none_or(|x| *x == n.name)) {
+                let name = &n.name;
+                match route(&n.topology, &from, &destination) {
                     Ok(path) => {
                         found = true;
                         println!("{name}: {path}");

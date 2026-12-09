@@ -1,11 +1,11 @@
 //! The node on real sockets: a VARA-style TCP server for the local program, and
-//! a client of the modem's command and data ports.
+//! a client of each modem's command and data ports.
 //!
 //! The program side follows VardeFM's own server (one client per port, a new
 //! connection replaces the old one, lines end in CR), including how it keeps a
 //! `DISCONNECT` from overtaking data written just before it on the other socket.
 
-use crate::config::Config;
+use crate::config::{Config, Modem};
 use crate::node::{In, Node, Out};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -41,12 +41,20 @@ impl Daemon {
     /// Listen for the program and start connecting to the modem. A listen port
     /// of 0 picks free ports. `quiet`: do not print the log.
     pub fn start(cfg: &Config, quiet: bool) -> io::Result<Self> {
+        if cfg.modems.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the configuration has no modem"));
+        }
         let (tx, rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let data_port = if cfg.listen.1 == 0 { 0 } else { cfg.listen.1 + 1 };
         let prog = ProgPort::bind(&cfg.listen.0, cfg.listen.1, data_port, tx.clone(), stop.clone())?;
         let (cmd_addr, data_addr) = (prog.cmd_addr, prog.data_addr);
-        let modem = ModemPort::start(cfg.modem.clone(), cfg.modem_data_port, tx, stop.clone());
+        let modems: Vec<ModemPort> = cfg
+            .modems
+            .iter()
+            .enumerate()
+            .map(|(m, modem)| ModemPort::start(m, modem, tx.clone(), stop.clone()))
+            .collect();
         let seed = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.subsec_nanos() ^ d.as_secs() as u32);
         let mut node = Node::new(cfg.node_config(), seed);
         let stopping = stop.clone();
@@ -69,14 +77,14 @@ impl Daemon {
                     match out {
                         Out::ProgLine(line) => write_to(&prog.cmd, format!("{line}\r").as_bytes()),
                         Out::ProgData(data) => write_to(&prog.data, &data),
-                        Out::ModemLine(line) => write_to(&modem.cmd, format!("{line}\r").as_bytes()),
-                        Out::ModemData(data) => write_to(&modem.data, &data),
+                        Out::ModemLine(m, line) => write_to(&modems[m].cmd, format!("{line}\r").as_bytes()),
+                        Out::ModemData(m, data) => write_to(&modems[m].data, &data),
                         Out::Log(line) if !quiet => println!("[{now:9.1}] {line}"),
                         Out::Log(_) => {}
                     }
                 }
             }
-            for slot in [&prog.cmd, &prog.data, &modem.cmd, &modem.data] {
+            for slot in [&prog.cmd, &prog.data].into_iter().chain(modems.iter().flat_map(|m| [&m.cmd, &m.data])) {
                 close(slot);
             }
         });
@@ -320,7 +328,7 @@ fn prog_cmd_loop(
     });
 }
 
-// ---- The modem --------------------------------------------------------------
+// ---- The modems -------------------------------------------------------------
 
 struct ModemPort {
     cmd: Slot,
@@ -328,17 +336,18 @@ struct ModemPort {
 }
 
 impl ModemPort {
-    /// Keep a connection to the modem's two ports, for as long as `stop` is false.
-    fn start(addr: (String, u16), data_port: u16, tx: Sender<In>, stop: Arc<AtomicBool>) -> Self {
+    /// Keep a connection to the two ports of modem `m`, for as long as `stop` is false.
+    fn start(m: usize, modem: &Modem, tx: Sender<In>, stop: Arc<AtomicBool>) -> Self {
         let port = Self { cmd: Arc::default(), data: Arc::default() };
         let (cmd, data) = (port.cmd.clone(), port.data.clone());
+        let modem = modem.clone();
         thread::spawn(move || {
-            let (host, cmd_port) = (addr.0.as_str(), addr.1);
+            let (host, cmd_port, data_port) = (modem.host.as_str(), modem.cmd_port, modem.data_port);
             while !stop.load(Ordering::Relaxed) {
                 let streams =
                     TcpStream::connect((host, cmd_port)).and_then(|c| Ok((c, TcpStream::connect((host, data_port))?)));
                 if let Ok((c, d)) = streams {
-                    if serve_modem(c, d, &tx, &cmd, &data).is_err() {
+                    if serve_modem(m, c, d, &tx, &cmd, &data).is_err() {
                         return;
                     }
                 }
@@ -352,8 +361,9 @@ impl ModemPort {
     }
 }
 
-/// One connection to the modem, until either socket ends. `Err`: the node is gone.
+/// One connection to modem `m`, until either socket ends. `Err`: the node is gone.
 fn serve_modem(
+    m: usize,
     mut cmd: TcpStream,
     data: TcpStream,
     tx: &Sender<In>,
@@ -367,7 +377,7 @@ fn serve_modem(
     };
     *cmd_slot.lock().unwrap() = Some(cmd_writer);
     *data_slot.lock().unwrap() = Some(data_writer);
-    tx.send(In::ModemUp).map_err(|_| ())?;
+    tx.send(In::ModemUp(m)).map_err(|_| ())?;
     let data_tx = tx.clone();
     let reader = thread::spawn(move || {
         let mut data = data;
@@ -376,7 +386,7 @@ fn serve_modem(
             match data.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if data_tx.send(In::ModemData(buf[..n].to_vec())).is_err() {
+                    if data_tx.send(In::ModemData(m, buf[..n].to_vec())).is_err() {
                         break;
                     }
                 }
@@ -385,9 +395,9 @@ fn serve_modem(
         // One socket without the other is no use.
         let _ = cmd_closer.shutdown(Shutdown::Both);
     });
-    read_lines(&mut cmd, |line| tx.send(In::ModemLine(line)).is_ok());
+    read_lines(&mut cmd, |line| tx.send(In::ModemLine(m, line)).is_ok());
     close(cmd_slot);
     close(data_slot);
     let _ = reader.join();
-    tx.send(In::ModemDown).map_err(|_| ())
+    tx.send(In::ModemDown(m)).map_err(|_| ())
 }

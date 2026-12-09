@@ -1,6 +1,7 @@
 //! Two VardeNet nodes in front of two real VardeFM modems, joined by VardeFM's
 //! simulated FM link (`sim-pair`). One hop: this checks that the node reads the
-//! real modem's host interface correctly. Several hops are in tests/fakeair.rs.
+//! real modem's host interface correctly. Several hops are in tests/fakeair.rs,
+//! and one test here has a relay with two modems between two such links.
 //!
 //! Set VARDENET_TEST_VERBOSE=1 to print both nodes' logs and every transmission.
 
@@ -12,9 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use vardefm_tnc::simpair::{SimPair, SimPairConfig};
-use vardenet::config::Config;
+use vardenet::config::{Config, Modem};
 use vardenet::net::Daemon;
-use vardenet::node::Timers;
+use vardenet::node::{Net, Timers};
 use vardenet::topology::Topology;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -155,9 +156,9 @@ struct Pair {
     _sim: SimPair,
 }
 
-/// Two modems on a simulated link, with a node in front of each.
-fn pair(mode: &str) -> Pair {
-    let sim = SimPair::start(SimPairConfig {
+/// Two real modems on a simulated FM link.
+fn link(mode: &str) -> SimPair {
+    SimPair::start(SimPairConfig {
         mode: mode.into(),
         cnr_db: Some(20.0),
         speed: SPEED,
@@ -166,11 +167,19 @@ fn pair(mode: &str) -> Pair {
         verbose: verbose(),
         ..SimPairConfig::default()
     })
-    .unwrap();
-    let links = vec!["LA1AA-7 - LA9ZZ-7".to_string()];
+    .unwrap()
+}
+
+/// The net LA1AA-7 - (relays) - LA9ZZ-7, with a program's call sign at each end.
+fn topology(chain: &str) -> Topology {
     let stations: BTreeMap<String, String> =
         [("LA1AA", "LA1AA-7"), ("LA9ZZ", "LA9ZZ-7")].iter().map(|(s, n)| (s.to_string(), n.to_string())).collect();
-    let topology = Topology::new(&links, &stations).unwrap();
+    Topology::new(&[chain.to_string()], &stations).unwrap()
+}
+
+/// A node in front of the given modems (command and data address of each).
+/// `on_second`: the neighbours it reaches on its second modem.
+fn node(call: &str, topology: &Topology, modems: &[(SocketAddr, SocketAddr)], on_second: &[&str]) -> Daemon {
     // The node's clock is real time and the link runs 20 times faster, so the
     // waits are 20 times shorter here.
     let d = Timers::default();
@@ -181,25 +190,42 @@ fn pair(mode: &str) -> Pair {
         hello_s: d.hello_s / SPEED * 4.0,
         ..d
     };
-    let node = |call: &str, (cmd, data): (SocketAddr, SocketAddr)| {
-        let cfg = Config {
-            node: call.to_string(),
-            listen: ("127.0.0.1".to_string(), 0),
-            modem: ("127.0.0.1".to_string(), cmd.port()),
-            modem_data_port: data.port(),
-            nets: vec![("TESTNET".to_string(), topology.clone())],
-            timers: timers.clone(),
-        };
-        Daemon::start(&cfg, !verbose()).unwrap()
+    let modems = modems.iter().zip(["vhf", "uhf"]).map(|((cmd, data), name)| Modem {
+        name: name.to_string(),
+        host: "127.0.0.1".to_string(),
+        cmd_port: cmd.port(),
+        data_port: data.port(),
+    });
+    let mut net = Net::new("TESTNET", topology.clone());
+    net.neighbours = on_second.iter().map(|n| (n.to_string(), 1)).collect();
+    let cfg = Config {
+        node: call.to_string(),
+        listen: ("127.0.0.1".to_string(), 0),
+        modems: modems.collect(),
+        direct: 0,
+        nets: vec![net],
+        timers,
     };
-    let (a, b) = (node("LA1AA-7", sim.addrs[0]), node("LA9ZZ-7", sim.addrs[1]));
+    Daemon::start(&cfg, !verbose()).unwrap()
+}
+
+/// Two modems on a simulated link, with a node in front of each.
+fn pair(mode: &str) -> Pair {
+    let sim = link(mode);
+    let topology = topology("LA1AA-7 - LA9ZZ-7");
+    let a = node("LA1AA-7", &topology, &[sim.addrs[0]], &[]);
+    let b = node("LA9ZZ-7", &topology, &[sim.addrs[1]], &[]);
     // Both nodes have reached their modems and set their call signs.
     thread::sleep(Duration::from_millis(400));
     Pair { a, b, _sim: sim }
 }
 
 fn programs(p: &Pair) -> (Host, Host) {
-    let (mut a, mut b) = (Host::connect("A", &p.a), Host::connect("B", &p.b));
+    programs_at(&p.a, &p.b)
+}
+
+fn programs_at(a: &Daemon, b: &Daemon) -> (Host, Host) {
+    let (mut a, mut b) = (Host::connect("A", a), Host::connect("B", b));
     a.command("MYCALL LA1AA");
     a.command("LISTEN ON");
     b.command("MYCALL LA9ZZ LA8YY");
@@ -316,4 +342,48 @@ fn direct_call_between_the_same_two_stations() {
     a.command("CONNECT LA1AA LA9ZZ VIA TESTNET");
     assert_eq!(a.expect("CONNECTED"), "CONNECTED LA1AA LA9ZZ NARROW");
     b.expect("CONNECTED");
+}
+
+/// Two hops over four real modems: the relay has one modem on each link, so it
+/// passes on what it receives while it is still receiving.
+#[test]
+fn a_relay_with_two_modems() {
+    // Dropped in this order: the nodes first, then the modems.
+    let (west, east) = (link("narrow"), link("narrow"));
+    let topology = topology("LA1AA-7 - LA5RR-7 - LA9ZZ-7");
+    let a = node("LA1AA-7", &topology, &[west.addrs[0]], &[]);
+    let relay = node("LA5RR-7", &topology, &[west.addrs[1], east.addrs[0]], &["LA9ZZ-7"]);
+    let z = node("LA9ZZ-7", &topology, &[east.addrs[1]], &[]);
+    thread::sleep(Duration::from_millis(400));
+    let (mut pa, mut pz) = programs_at(&a, &z);
+
+    let t = Instant::now();
+    pa.command("CONNECT LA1AA LA9ZZ VIA TESTNET");
+    assert_eq!(pa.expect("CONNECTED"), "CONNECTED LA1AA LA9ZZ NARROW");
+    let connect_s = sim_s(t);
+    pz.expect("PENDING");
+    assert_eq!(pz.expect("CONNECTED"), "CONNECTED LA1AA LA9ZZ NARROW");
+
+    let (out, back) = (payload(4000, 1), payload(6000, 2));
+    let t = Instant::now();
+    pa.write(&out);
+    assert_eq!(pz.wait_rx(out.len()), out);
+    pz.write(&back);
+    assert_eq!(pa.wait_rx(back.len()), back);
+    let data_s = sim_s(t);
+
+    let last = payload(2500, 3);
+    pa.write(&last);
+    pa.send("DISCONNECT");
+    pa.expect("DISCONNECTED");
+    pz.expect("DISCONNECTED");
+    thread::sleep(Duration::from_millis(200));
+    let got = pz.wait_rx(out.len() + last.len());
+    assert_eq!(got[out.len()..], last[..]);
+    assert_eq!((pa.count("DISCONNECTED"), pz.count("DISCONNECTED")), (1, 1));
+    println!(
+        "narrow, two hops through a relay with two modems: circuit connected in {connect_s:.1} s, \
+         4 kB out and 6 kB back in {data_s:.1} s (simulated time)"
+    );
+    drop((a, relay, z));
 }
