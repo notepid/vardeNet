@@ -10,7 +10,7 @@ of a net must run the same minor version.
 - **Several radios per node.** A node can drive several VardeFM modems. Each neighbour is
   reached on one of them, and a relay with a radio towards each side keeps both link
   sessions up. See "Several radios" in the README. (#1)
-- **Release archives.** Every push builds the program for Windows, Linux (PC and
+- **Release archives.** Every pull request and every push to `main` builds the program for Windows, Linux (PC and
   Raspberry Pi) and macOS, and a version tag publishes the archives as a GitHub release.
 
 ## [0.1.0]

@@ -261,7 +261,7 @@ depends only on the modem's TCP interface.
 
 ### Releases
 
-Every push builds the archives for all platforms (`.github/workflows/build.yml`); they
+Every pull request and every push to `main` builds the archives for all platforms (`.github/workflows/build.yml`); they
 are kept for a week under the run's artifacts. To publish a release:
 
 1. Set `version` in `Cargo.toml`, run `cargo build` so `Cargo.lock` follows, and move the

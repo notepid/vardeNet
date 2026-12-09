@@ -1,5 +1,5 @@
 # Builds the release archives for every platform. Called by ci.yml (snapshot
-# builds on every push) and release.yml (tagged releases).
+# builds on pull requests and pushes to main) and release.yml (tagged releases).
 name: Build
 
 on:
