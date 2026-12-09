@@ -1204,3 +1204,49 @@ fn a_modem_that_is_not_there() {
     net.neighbours.insert("LA2BB-7".to_string(), 1);
     Node::new(NodeConfig::single("LA1AA-7", vec![net], timers()), 1);
 }
+
+/// The radio towards a neighbour is away, not the neighbour: a station behind
+/// it is still reached, the long way round on the other radio.
+#[test]
+fn the_called_node_is_reached_on_the_other_radio() {
+    let mut w = World::two_radios(
+        &["LA1AA-7 - LA2BB-7", "LA1AA-7 - LA3CC-7 - LA2BB-7"],
+        &[("LA1AA", "LA1AA-7"), ("LA9ZZ", "LA2BB-7")],
+        &[("LA1AA-7", &["LA3CC-7"])],
+        timers(),
+    );
+    let (a, b) = (w.index("LA1AA-7"), w.index("LA2BB-7"));
+    w.program(a, "LA1AA");
+    w.program(b, "LA9ZZ");
+    w.nodes[a].as_mut().unwrap().input(w.now, In::ModemDown(0));
+    w.command(a, &format!("CONNECT LA1AA LA9ZZ VIA {NET}"));
+    w.run_until(90.0, "connected through LA3CC-7", |w| w.has(b, "CONNECTED LA1AA LA9ZZ NARROW"));
+    assert!(w.log.iter().any(|l| l.contains("no modem for LA2BB-7, trying LA3CC-7")), "{}", w.log.join("\n"));
+    w.send(b, b"hello");
+    w.run_until(120.0, "data back", |w| w.data[a] == b"hello");
+}
+
+/// Both modems are away, and the first choice's comes back: the circuit has
+/// not been moved to the other one, and nothing was given up on.
+#[test]
+fn the_first_choice_is_kept_while_no_modem_is_there() {
+    let mut w = World::two_radios(
+        &["LA1AA-7 - LA2BB-7 - LA4DD-7", "LA1AA-7 - LA3CC-7 - LA4DD-7"],
+        &[("LA1AA", "LA1AA-7"), ("LA9ZZ", "LA4DD-7")],
+        &[("LA1AA-7", &["LA3CC-7"])],
+        timers(),
+    );
+    let (a, d) = (w.index("LA1AA-7"), w.index("LA4DD-7"));
+    w.program(a, "LA1AA");
+    w.program(d, "LA9ZZ");
+    for m in [0, 1] {
+        w.nodes[a].as_mut().unwrap().input(w.now, In::ModemDown(m));
+    }
+    w.command(a, &format!("CONNECT LA1AA LA9ZZ VIA {NET}"));
+    w.run(40.0);
+    w.nodes[a].as_mut().unwrap().input(w.now, In::ModemUp(0));
+    w.settle();
+    w.run_until(40.0, "connected through the first choice", |w| w.has(a, "CONNECTED LA1AA LA9ZZ NARROW"));
+    assert!(!w.log.iter().any(|l| l.contains("trying")), "{}", w.log.join("\n"));
+    assert!(w.log.iter().any(|l| l.contains("LA1AA-7: [vhf] link session with LA2BB-7")));
+}

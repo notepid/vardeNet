@@ -114,7 +114,8 @@ neighbours = { "LA3DDD-7" = "uhf" }    # ... except these
 - A net without `modem` uses the first modem in the file. So does `direct` when it is left
   out. Write `direct` above the first `[table]`, or TOML reads it as a key of that table.
 - A modem that has been out of reach for 15 s is passed by: a circuit that has not yet
-  started through one of its neighbours takes its next-shortest path, if it has one.
+  started through one of its neighbours takes the shortest path that leaves on a modem
+  which is there, if there is one. Otherwise it waits for the modem.
 - Each modem holds its own link session. A relay with one radio towards each side keeps
   both sessions up and passes frames on while it is still receiving them.
 - The node has the same call sign on every modem.

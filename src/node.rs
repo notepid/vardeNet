@@ -719,10 +719,9 @@ impl Node {
         self.circuits.insert(id.clone(), Circuit { id, net, source, target, ends: [up, down], last_activity: now });
     }
 
-    /// `peer` on modem `m` cannot be reached (`why`): circuits that have not
-    /// started through it try another way. `give_up`: a circuit with no other
-    /// way is broken; otherwise it stays where it is.
-    fn reroute(&mut self, now: f64, m: usize, peer: &str, why: &str, give_up: bool) {
+    /// Calls to `peer` on modem `m` keep failing: circuits that have not started
+    /// through it try another way.
+    fn reroute(&mut self, now: f64, m: usize, peer: &str) {
         let me = self.cfg.node.clone();
         let mut dead = Vec::new();
         for (id, c) in self.circuits.iter_mut() {
@@ -732,25 +731,23 @@ impl Node {
             }
             let Some(Item::Open { visited, .. }) = end.first_unacked() else { continue };
             let mut avoid = visited.clone();
-            avoid.push(peer.to_string());
+            end.tried.push(peer.to_string());
             avoid.extend(end.tried.iter().cloned());
             let net = self.cfg.nets.iter().find(|n| n.name == c.net);
             let host = net.and_then(|n| n.topology.station_node(&c.target));
             let next = host.and_then(|node| net.and_then(|n| n.topology.next_hop(&me, node, &avoid)));
             match next.zip(net) {
                 Some((next, net)) => {
-                    self.out.push(Out::Log(format!("circuit {id}: {why}, trying {next}")));
-                    end.tried.push(peer.to_string());
+                    self.out.push(Out::Log(format!("circuit {id}: {peer} does not answer, trying {next}")));
                     end.side = Side::Peer(next.to_string());
                     end.modem = net.modem_for(next);
                     end.progress_at = now;
                 }
-                None if give_up => dead.push(id.clone()),
-                None => {}
+                None => dead.push(id.clone()),
             }
         }
         for id in dead {
-            self.log(format!("circuit {id}: {why} and there is no other way"));
+            self.log(format!("circuit {id}: {peer} does not answer and there is no other way"));
             if let Some(c) = self.circuits.get_mut(&id) {
                 c.ends[1].finish();
             }
@@ -1010,7 +1007,7 @@ impl Node {
         p.next_try = now + wait;
         self.radio_log(m, format!("no answer from {peer} ({fails} in a row); next call in {wait:.0} s"));
         if fails >= self.cfg.timers.reroute_after {
-            self.reroute(now, m, peer, &format!("{peer} does not answer"), true);
+            self.reroute(now, m, peer);
         }
     }
 
@@ -1220,17 +1217,31 @@ impl Node {
     }
 
     /// Modem `m` has been away for a while: circuits that have not started
-    /// through its neighbours take another way, if they have one. The others
-    /// wait for it.
+    /// through its neighbours leave on a modem that is there, if a path starts
+    /// on one. The others wait for it.
+    ///
+    /// It is the radio that is missing, not the neighbour: the neighbour stays
+    /// a node the new path may pass or end at, and it is not given up on, so
+    /// the circuit can come back to it.
     fn leave_modem(&mut self, now: f64, m: usize) {
-        let waiting = |c: &Circuit| {
-            let end = &c.ends[1];
-            (end.modem == m && !end.ever_sent && end.pending()).then(|| end.peer().map(str::to_string)).flatten()
-        };
-        let peers: BTreeSet<String> = self.circuits.values().filter_map(waiting).collect();
-        for peer in peers {
-            let why = format!("no modem for {peer}");
-            self.reroute(now, m, &peer, &why, false);
+        let me = &self.cfg.node;
+        for (id, c) in self.circuits.iter_mut() {
+            let end = &mut c.ends[1];
+            if end.modem != m || end.ever_sent || end.finished {
+                continue;
+            }
+            let Some(Item::Open { visited, .. }) = end.first_unacked() else { continue };
+            let mut avoid = visited.clone();
+            avoid.extend(end.tried.iter().cloned());
+            let Some(net) = self.cfg.nets.iter().find(|n| n.name == c.net) else { continue };
+            let Some(host) = net.topology.station_node(&c.target) else { continue };
+            let there = |n: &str| !matches!(self.ports[net.modem_for(n)].radio, Radio::Down);
+            let Some(next) = net.topology.next_hop_where(me, host, &avoid, there) else { continue };
+            let peer = end.peer().unwrap_or_default();
+            self.out.push(Out::Log(format!("circuit {id}: no modem for {peer}, trying {next}")));
+            end.side = Side::Peer(next.to_string());
+            end.modem = net.modem_for(next);
+            end.progress_at = now;
         }
     }
 

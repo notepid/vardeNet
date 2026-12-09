@@ -196,8 +196,18 @@ fn valid_modem_name(n: &str) -> bool {
 
 /// Whether two host names are surely the same machine, as far as the text tells.
 fn same_host(a: &str, b: &str) -> bool {
-    let local = |h: &str| if h.eq_ignore_ascii_case("localhost") { "127.0.0.1".to_string() } else { h.to_lowercase() };
+    let local = |h: &str| match h.to_lowercase().as_str() {
+        "localhost" | "::1" | "[::1]" => "127.0.0.1".to_string(),
+        h => h.to_string(),
+    };
     local(a) == local(b)
+}
+
+/// Whether a server listening on `listen` takes the port on `host` too: the
+/// same host, or every address of this machine and `host` is this machine.
+fn listens_on(listen: &str, host: &str) -> bool {
+    let every = matches!(listen, "0.0.0.0" | "::" | "[::]");
+    same_host(listen, host) || (every && (same_host(host, "127.0.0.1") || same_host(host, listen)))
 }
 
 /// The modems, in the order of the file. None may be on the ports where the
@@ -220,11 +230,9 @@ fn modems(raw: Option<RawModems>, listen: &(String, u16)) -> Result<Vec<Modem>, 
         }
         let (host, port) = address(&key, &addr)?;
         let modem = Modem::new(name, host, port);
-        let clash = |host: &str, port: u16| {
-            same_host(host, &modem.host)
-                && [port, port + 1].iter().any(|p| [modem.cmd_port, modem.data_port].contains(p))
-        };
-        if clash(&listen.0, listen.1) {
+        let overlap = |port: u16| [port, port + 1].iter().any(|p| [modem.cmd_port, modem.data_port].contains(p));
+        let clash = |host: &str, port: u16| same_host(host, &modem.host) && overlap(port);
+        if listens_on(&listen.0, &modem.host) && overlap(listen.1) {
             return Err(format!("{key} = {addr:?}: the program connects on these ports (see listen)"));
         }
         // Two modems on one port would both be the same radio.
@@ -455,6 +463,14 @@ links = ["LA2T-7 - LA9OO-7"]
         assert!(with("127.0.0.1:8310", "LocalHost:8300").contains("modem vhf is on these ports"));
         assert!(with("127.0.0.1:8310", "127.0.0.1:8401").contains("the program connects on these ports"));
         assert!(with("127.0.0.1:8310", "127.0.0.1:8399").contains("the program connects on these ports"));
+        // Listening on every address takes the port on this machine's own ones.
+        let everywhere = |host: &str| {
+            format!("listen = \"{host}:8400\"\n{}", TWO_RADIOS.replace("127.0.0.1:8310", "localhost:8400"))
+        };
+        assert!(err(&everywhere("0.0.0.0")).contains("the program connects on these ports"));
+        assert!(err(&everywhere("[::]")).contains("the program connects on these ports"));
+        let far = format!("listen = \"0.0.0.0:8400\"\n{}", TWO_RADIOS.replace("127.0.0.1:8310", "pi.local:8400"));
+        assert_eq!(parse(&far, Path::new(".")).unwrap().modems.len(), 3);
         // The same ports on another machine are another modem.
         assert_eq!(
             parse(&TWO_RADIOS.replace("127.0.0.1:8310", "pi.local:8400"), Path::new(".")).unwrap().modems.len(),
