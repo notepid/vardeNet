@@ -1,10 +1,13 @@
 //! One VardeNet node as a state machine: the local program on one side, the
-//! modem on the other. It has no sockets, threads or clock: feed it input with
+//! modems on the other. It has no sockets, threads or clock: feed it input with
 //! the time, and collect its output.
 //!
-//! The modem holds one session at a time, so the node is always in one of a few
-//! radio states: idle, calling a neighbour, in a link session with a neighbour
-//! (exchanging [`Frame`]s), or passing a direct session through to the program.
+//! A modem holds one session at a time, so each of the node's modems is always
+//! in one of a few radio states: idle, calling a neighbour, in a link session
+//! with a neighbour (exchanging [`Frame`]s), or passing a direct session through
+//! to the program. Every neighbour is reached on one modem (see [`Net`]), and
+//! the modems work at the same time: a relay with a radio for each side keeps
+//! both sessions up.
 
 use crate::circuit::{Circuit, End, Side};
 use crate::frame::{self, reason, CircuitId, Frame, Item, MAX_DATA, MAX_VISITED, PROTOCOL_VERSION, RESET_ACK};
@@ -68,13 +71,48 @@ impl Default for Timers {
     }
 }
 
+/// A net, and the modems this node reaches its neighbours on. The modems are
+/// indexes into [`NodeConfig::modems`].
+#[derive(Clone, Debug)]
+pub struct Net {
+    pub name: String,
+    pub topology: Topology,
+    /// The modem for the neighbours not named in `neighbours`.
+    pub modem: usize,
+    /// Neighbours on another modem.
+    pub neighbours: BTreeMap<String, usize>,
+}
+
+impl Net {
+    /// A net with all its neighbours on the first modem.
+    pub fn new(name: impl Into<String>, topology: Topology) -> Self {
+        Self { name: name.into(), topology, modem: 0, neighbours: BTreeMap::new() }
+    }
+
+    /// The modem this node calls `neighbour` on.
+    pub fn modem_for(&self, neighbour: &str) -> usize {
+        self.neighbours.get(neighbour).copied().unwrap_or(self.modem)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct NodeConfig {
-    /// This node's call sign on the air.
+    /// This node's call sign on the air, the same on every modem.
     pub node: String,
-    /// Net name and map.
-    pub nets: Vec<(String, Topology)>,
+    pub nets: Vec<Net>,
+    /// The modems' names, for the log. One radio each; at least one.
+    pub modems: Vec<String>,
+    /// The modem for direct calls. It alone listens for the program's call
+    /// signs, and its `PTT`, `BUSY` and `IAMALIVE` lines go to the program.
+    pub direct: usize,
     pub timers: Timers,
+}
+
+impl NodeConfig {
+    /// One modem, which every net uses.
+    pub fn single(node: impl Into<String>, nets: Vec<Net>, timers: Timers) -> Self {
+        Self { node: node.into(), nets, modems: vec!["modem".to_string()], direct: 0, timers }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,20 +123,22 @@ pub enum In {
     ProgData(Vec<u8>),
     /// The local program closed its command port.
     ProgClosed,
-    /// The connection to the modem is up.
-    ModemUp,
-    ModemLine(String),
-    ModemData(Vec<u8>),
-    /// The connection to the modem is lost.
-    ModemDown,
+    /// The connection to a modem is up. Here and below, the number is the
+    /// modem's index in [`NodeConfig::modems`].
+    ModemUp(usize),
+    ModemLine(usize, String),
+    ModemData(usize, Vec<u8>),
+    /// The connection to a modem is lost.
+    ModemDown(usize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Out {
     ProgLine(String),
     ProgData(Vec<u8>),
-    ModemLine(String),
-    ModemData(Vec<u8>),
+    /// For the modem with this index.
+    ModemLine(usize, String),
+    ModemData(usize, Vec<u8>),
     /// For the operator.
     Log(String),
 }
@@ -182,8 +222,27 @@ struct PeerState {
     next_try: f64,
 }
 
+/// One modem with its radio, and the neighbours reached on it.
+#[derive(Debug)]
+struct Port {
+    radio: Radio,
+    /// One entry per command the modem has not answered: true for a CONNECT.
+    cmds: VecDeque<bool>,
+    /// Bytes waiting in the modem, as far as we know.
+    modem_buf: usize,
+    /// `NARROW` or `WIDE`, from the modem's last CONNECTED.
+    mode: String,
+    tail: Option<Tail>,
+    /// Until when modem data still belongs to a direct session that has ended.
+    direct_tail: f64,
+    /// Since when there has been no connection to the modem.
+    down_since: Option<f64>,
+    peers: BTreeMap<String, PeerState>,
+}
+
 /// Where a received frame came from.
 struct Rx<'a> {
+    modem: usize,
     peer: &'a str,
     /// In a session: answers can be written.
     live: bool,
@@ -199,24 +258,39 @@ pub struct Node {
     local: Local,
     /// The last `BUFFER n` sent to the program for its circuit.
     last_buffer: Option<usize>,
-    radio: Radio,
-    /// One entry per command the modem has not answered: true for a CONNECT.
-    cmds: VecDeque<bool>,
-    /// Bytes waiting in the modem, as far as we know.
-    modem_buf: usize,
-    /// `NARROW` or `WIDE`, from the modem's last CONNECTED.
-    mode: String,
-    tail: Option<Tail>,
-    /// Until when modem data still belongs to a direct session that has ended.
-    direct_tail: f64,
-    peers: BTreeMap<String, PeerState>,
+    /// One per modem, in the order of [`NodeConfig::modems`].
+    ports: Vec<Port>,
     circuits: BTreeMap<CircuitId, Circuit>,
     next_circuit: u16,
 }
 
 impl Node {
     /// `seed` varies the backoff times and the first circuit number.
-    pub fn new(cfg: NodeConfig, seed: u32) -> Self {
+    /// Panics if the configuration names a modem that is not in its list.
+    pub fn new(mut cfg: NodeConfig, seed: u32) -> Self {
+        if cfg.modems.is_empty() {
+            cfg.modems.push("modem".to_string());
+        }
+        // A modem that is not there would never come up: its neighbours could
+        // not be reached, and nothing would say why.
+        let used = cfg.nets.iter().flat_map(|n| n.neighbours.values().chain([&n.modem])).chain([&cfg.direct]);
+        if let Some(m) = used.copied().find(|&m| m >= cfg.modems.len()) {
+            panic!("NodeConfig names modem {m}, and there are {}", cfg.modems.len());
+        }
+        let ports = cfg
+            .modems
+            .iter()
+            .map(|_| Port {
+                radio: Radio::Down,
+                cmds: VecDeque::new(),
+                modem_buf: 0,
+                mode: "NARROW".to_string(),
+                tail: None,
+                direct_tail: f64::NEG_INFINITY,
+                down_since: None,
+                peers: BTreeMap::new(),
+            })
+            .collect();
         Self {
             cfg,
             out: Vec::new(),
@@ -226,13 +300,7 @@ impl Node {
             prog_listen: false,
             local: Local::None,
             last_buffer: None,
-            radio: Radio::Down,
-            cmds: VecDeque::new(),
-            modem_buf: 0,
-            mode: "NARROW".to_string(),
-            tail: None,
-            direct_tail: f64::NEG_INFINITY,
-            peers: BTreeMap::new(),
+            ports,
             circuits: BTreeMap::new(),
             next_circuit: (seed >> 8) as u16,
         }
@@ -249,6 +317,13 @@ impl Node {
     }
 
     pub fn input(&mut self, now: f64, input: In) {
+        let modem = match &input {
+            In::ModemUp(m) | In::ModemDown(m) | In::ModemLine(m, _) | In::ModemData(m, _) => Some(*m),
+            _ => None,
+        };
+        if modem.is_some_and(|m| m >= self.ports.len()) {
+            return;
+        }
         match input {
             In::ProgLine(line) => self.prog_line(now, &line),
             In::ProgData(data) => self.prog_data(now, data),
@@ -256,19 +331,19 @@ impl Node {
                 self.prog_attached = false;
                 self.prog_abort(now, false);
             }
-            In::ModemUp => {
-                self.modem_lost();
-                self.radio = Radio::Idle;
-                self.send_mycall();
-                self.modem_cmd("LISTEN ON", false);
-                self.log("modem connected".to_string());
+            In::ModemUp(m) => {
+                self.modem_lost(m);
+                self.ports[m].radio = Radio::Idle;
+                self.send_mycall(m);
+                self.modem_cmd(m, "LISTEN ON", false);
+                self.radio_log(m, "modem connected".to_string());
             }
-            In::ModemDown => {
-                self.modem_lost();
-                self.log("modem connection lost".to_string());
+            In::ModemDown(m) => {
+                self.modem_lost(m);
+                self.radio_log(m, "modem connection lost".to_string());
             }
-            In::ModemLine(line) => self.modem_line(now, line),
-            In::ModemData(data) => self.modem_data(now, data),
+            In::ModemLine(m, line) => self.modem_line(now, m, line),
+            In::ModemData(m, data) => self.modem_data(now, m, data),
         }
         self.step(now);
     }
@@ -281,9 +356,11 @@ impl Node {
     fn step(&mut self, now: f64) {
         self.timers(now);
         self.circuits.retain(|_, c| !c.finished());
-        self.pump(now);
-        self.session_end(now);
-        self.schedule(now);
+        for m in 0..self.ports.len() {
+            self.pump(now, m);
+            self.session_end(now, m);
+            self.schedule(now, m);
+        }
         self.report_buffer(false);
     }
 
@@ -295,9 +372,18 @@ impl Node {
         self.out.push(Out::Log(line));
     }
 
-    fn modem_cmd(&mut self, line: impl Into<String>, connect: bool) {
-        self.cmds.push_back(connect);
-        self.out.push(Out::ModemLine(line.into()));
+    /// A log line about one radio. It names the modem when there are several.
+    fn radio_log(&mut self, m: usize, line: String) {
+        if self.ports.len() > 1 {
+            self.log(format!("[{}] {line}", self.cfg.modems[m]));
+        } else {
+            self.log(line);
+        }
+    }
+
+    fn modem_cmd(&mut self, m: usize, line: impl Into<String>, connect: bool) {
+        self.ports[m].cmds.push_back(connect);
+        self.out.push(Out::ModemLine(m, line.into()));
     }
 
     /// 0 to 1 (xorshift).
@@ -308,8 +394,8 @@ impl Node {
         f64::from(self.rng) / f64::from(u32::MAX)
     }
 
-    fn topology(&self, net: &str) -> Option<&Topology> {
-        self.cfg.nets.iter().find(|(n, _)| n == net).map(|(_, t)| t)
+    fn net(&self, name: &str) -> Option<&Net> {
+        self.cfg.nets.iter().find(|n| n.name == name)
     }
 
     // ---- The local program -------------------------------------------------
@@ -325,8 +411,9 @@ impl Node {
                 }
                 self.prog_calls = calls;
                 self.prog("OK");
-                if !matches!(self.radio, Radio::Down) {
-                    self.send_mycall();
+                let direct = self.cfg.direct;
+                if !matches!(self.ports[direct].radio, Radio::Down) {
+                    self.send_mycall(direct);
                 }
             }
             ProgCmd::Listen(on) => {
@@ -356,14 +443,17 @@ impl Node {
         }
     }
 
-    /// The modem listens for the node's call sign and the program's.
-    fn send_mycall(&mut self) {
+    /// Every modem listens for the node's call sign; the one for direct calls
+    /// also for the program's.
+    fn send_mycall(&mut self, m: usize) {
         let mut line = format!("MYCALL {}", self.cfg.node);
-        for call in &self.prog_calls {
-            line.push(' ');
-            line.push_str(call);
+        if m == self.cfg.direct {
+            for call in &self.prog_calls {
+                line.push(' ');
+                line.push_str(call);
+            }
         }
-        self.modem_cmd(line, false);
+        self.modem_cmd(m, line, false);
     }
 
     fn prog_connect(&mut self, now: f64, source: String, target: String, via: Vec<String>) {
@@ -371,12 +461,12 @@ impl Node {
         // `VIA <net>` names the net. Without VIA, the first net that knows the
         // target behind another node. Anything else is a direct call.
         let named = match via.as_slice() {
-            [name] => self.cfg.nets.iter().position(|(n, _)| n == name),
+            [name] => self.cfg.nets.iter().position(|n| n.name == *name),
             _ => None,
         };
         let net = named.or_else(|| {
             let known = |t: &Topology| t.station_node(&target).is_some_and(|node| node != me);
-            self.cfg.nets.iter().position(|(_, t)| via.is_empty() && known(t))
+            self.cfg.nets.iter().position(|n| via.is_empty() && known(&n.topology))
         });
         match net {
             Some(i) => self.open_circuit(now, i, source, target),
@@ -394,18 +484,18 @@ impl Node {
 
     fn open_circuit(&mut self, now: f64, net: usize, source: String, target: String) {
         let me = self.cfg.node.clone();
-        let (name, topo) = &self.cfg.nets[net];
-        let name = name.clone();
-        let host = topo.station_node(&target).filter(|node| *node != me);
-        let next = host.and_then(|node| topo.next_hop(&me, node, &[])).map(str::to_string);
-        let Some(next) = next else {
+        let net = &self.cfg.nets[net];
+        let name = net.name.clone();
+        let host = net.topology.station_node(&target).filter(|node| *node != me);
+        let next = host.and_then(|node| net.topology.next_hop(&me, node, &[]));
+        let Some((next, modem)) = next.map(|next| (next.to_string(), net.modem_for(next))) else {
             self.log(format!("{source} > {target}: no route in {name}"));
             return self.prog("DISCONNECTED");
         };
         let id = CircuitId { origin: me.clone(), n: self.next_circuit };
         self.next_circuit = self.next_circuit.wrapping_add(1);
         self.log(format!("circuit {id}: {source} > {target} in {name}, first hop {next}"));
-        let mut down = End::new(Side::Peer(next), now);
+        let mut down = End::to_peer(&next, modem, now);
         let open = Item::Open { net: name.clone(), source: source.clone(), target: target.clone(), visited: vec![me] };
         down.push(now, open);
         let ends = [End::new(Side::Local, now), down];
@@ -429,7 +519,7 @@ impl Node {
             }
             Local::Circuit { state: LState::Closing, .. } => {}
             Local::Circuit { .. } | Local::DirectWait { .. } => self.prog_abort(now, true),
-            Local::Direct => self.modem_cmd("DISCONNECT", false),
+            Local::Direct => self.modem_cmd(self.cfg.direct, "DISCONNECT", false),
         }
     }
 
@@ -457,7 +547,7 @@ impl Node {
             Local::Direct => {
                 // The modem answers with DISCONNECTED, which ends it.
                 self.local = Local::Direct;
-                self.modem_cmd("ABORT", false);
+                self.modem_cmd(self.cfg.direct, "ABORT", false);
             }
         }
     }
@@ -480,7 +570,9 @@ impl Node {
                     self.report_buffer(true);
                 }
             }
-            Local::Direct if matches!(self.radio, Radio::Direct) => self.out.push(Out::ModemData(data)),
+            Local::Direct if matches!(self.ports[self.cfg.direct].radio, Radio::Direct) => {
+                self.out.push(Out::ModemData(self.cfg.direct, data));
+            }
             // Not connected: dropped, as the modem does.
             _ => {}
         }
@@ -538,6 +630,8 @@ impl Node {
     fn deliver(&mut self, now: f64, id: &CircuitId, to: usize, item: Item) {
         let Some(c) = self.circuits.get_mut(id) else { return };
         c.last_activity = now;
+        // The program is told the speed of the radio its circuit leaves on.
+        let mode = &self.ports[c.ends[1 - to].modem].mode;
         let end = &mut c.ends[to];
         if end.finished {
             return;
@@ -558,7 +652,7 @@ impl Node {
                 if let Local::Circuit { state, .. } = &mut self.local {
                     if *state == LState::Opening {
                         *state = LState::Open;
-                        let line = format!("CONNECTED {} {} {}", c.source, c.target, self.mode);
+                        let line = format!("CONNECTED {} {} {mode}", c.source, c.target);
                         self.out.push(Out::ProgLine(line));
                         self.out.push(Out::Log(format!("circuit {id}: connected")));
                     }
@@ -574,12 +668,14 @@ impl Node {
     }
 
     /// An OPEN for a circuit we do not know: we are a relay for it, or its end.
-    fn open_arrived(&mut self, now: f64, peer: &str, id: CircuitId, open: Item) {
+    fn open_arrived(&mut self, now: f64, rx: &Rx, id: CircuitId, open: Item) {
         let Item::Open { net, source, target, mut visited } = open else { return };
         let me = self.cfg.node.clone();
-        let mut up = End::new(Side::Peer(peer.to_string()), now);
+        let peer = rx.peer;
+        // The way back is the radio the OPEN came in on, whatever our map says.
+        let mut up = End::to_peer(peer, rx.modem, now);
         up.recv_next = 1;
-        let host = self.topology(&net).and_then(|t| t.station_node(&target)).map(str::to_string);
+        let host = self.net(&net).and_then(|n| n.topology.station_node(&target)).map(str::to_string);
         let down = if host.as_deref() == Some(me.as_str()) {
             let free = self.prog_attached && self.prog_listen && matches!(self.local, Local::None);
             if free && self.prog_calls.contains(&target) {
@@ -588,7 +684,7 @@ impl Node {
                 self.local = Local::Circuit { id: id.clone(), state: LState::Open, since: now };
                 self.last_buffer = Some(0);
                 self.prog("PENDING");
-                self.prog(format!("CONNECTED {source} {target} {}", self.mode));
+                self.prog(format!("CONNECTED {source} {target} {}", self.ports[rx.modem].mode));
                 End::new(Side::Local, now)
             } else {
                 self.log(format!(
@@ -598,16 +694,16 @@ impl Node {
                 End::nobody(now)
             }
         } else {
-            let next = match &host {
-                Some(node) if visited.len() < MAX_VISITED => {
-                    self.topology(&net).and_then(|t| t.next_hop(&me, node, &visited)).map(str::to_string)
+            let next = match (&host, self.net(&net)) {
+                (Some(node), Some(n)) if visited.len() < MAX_VISITED => {
+                    n.topology.next_hop(&me, node, &visited).map(|next| (next.to_string(), n.modem_for(next)))
                 }
                 _ => None,
             };
             match next {
-                Some(next) => {
+                Some((next, modem)) => {
                     self.log(format!("circuit {id}: {source} > {target}, relaying from {peer} to {next}"));
-                    let mut down = End::new(Side::Peer(next), now);
+                    let mut down = End::to_peer(&next, modem, now);
                     visited.push(me);
                     let open = Item::Open { net: net.clone(), source: source.clone(), target: target.clone(), visited };
                     down.push(now, open);
@@ -623,33 +719,38 @@ impl Node {
         self.circuits.insert(id.clone(), Circuit { id, net, source, target, ends: [up, down], last_activity: now });
     }
 
-    /// Calls to `peer` keep failing: circuits that have not started through it
-    /// try another way.
-    fn reroute(&mut self, now: f64, peer: &str) {
+    /// `peer` on modem `m` cannot be reached (`why`): circuits that have not
+    /// started through it try another way. `give_up`: a circuit with no other
+    /// way is broken; otherwise it stays where it is.
+    fn reroute(&mut self, now: f64, m: usize, peer: &str, why: &str, give_up: bool) {
         let me = self.cfg.node.clone();
         let mut dead = Vec::new();
         for (id, c) in self.circuits.iter_mut() {
             let end = &mut c.ends[1];
-            if !end.is_peer(peer) || end.ever_sent || end.finished {
+            if !end.is_link(m, peer) || end.ever_sent || end.finished {
                 continue;
             }
             let Some(Item::Open { visited, .. }) = end.first_unacked() else { continue };
             let mut avoid = visited.clone();
-            end.tried.push(peer.to_string());
+            avoid.push(peer.to_string());
             avoid.extend(end.tried.iter().cloned());
-            let topo = self.cfg.nets.iter().find(|(n, _)| *n == c.net).map(|(_, t)| t);
-            let host = topo.and_then(|t| t.station_node(&c.target));
-            match host.and_then(|node| topo.and_then(|t| t.next_hop(&me, node, &avoid))) {
-                Some(next) => {
-                    self.out.push(Out::Log(format!("circuit {id}: {peer} does not answer, trying {next}")));
+            let net = self.cfg.nets.iter().find(|n| n.name == c.net);
+            let host = net.and_then(|n| n.topology.station_node(&c.target));
+            let next = host.and_then(|node| net.and_then(|n| n.topology.next_hop(&me, node, &avoid)));
+            match next.zip(net) {
+                Some((next, net)) => {
+                    self.out.push(Out::Log(format!("circuit {id}: {why}, trying {next}")));
+                    end.tried.push(peer.to_string());
                     end.side = Side::Peer(next.to_string());
+                    end.modem = net.modem_for(next);
                     end.progress_at = now;
                 }
-                None => dead.push(id.clone()),
+                None if give_up => dead.push(id.clone()),
+                None => {}
             }
         }
         for id in dead {
-            self.log(format!("circuit {id}: {peer} does not answer and there is no other way"));
+            self.log(format!("circuit {id}: {why} and there is no other way"));
             if let Some(c) = self.circuits.get_mut(&id) {
                 c.ends[1].finish();
             }
@@ -678,18 +779,18 @@ impl Node {
         if rx.live && ok {
             let mut bytes = Vec::new();
             for id in acks {
-                let end = self.circuits.get(&id).and_then(|c| c.end_of(rx.peer).map(|e| &c.ends[e]));
+                let end = self.circuits.get(&id).and_then(|c| c.end_of(rx.modem, rx.peer).map(|e| &c.ends[e]));
                 if let Some(end) = end {
                     frame::encode(&mut bytes, &Frame::Ack { id, seq: end.recv_next });
                 }
             }
-            self.send_bytes(now, bytes);
+            self.send_bytes(now, rx.modem, bytes);
         }
         ok
     }
 
     fn on_frame(&mut self, now: f64, rx: &Rx, f: Frame, acks: &mut BTreeSet<CircuitId>) -> bool {
-        if let (true, Radio::Link(s)) = (rx.live, &mut self.radio) {
+        if let (true, Radio::Link(s)) = (rx.live, &mut self.ports[rx.modem].radio) {
             s.last_activity = now;
             match &f {
                 Frame::Hello { version, node } => {
@@ -705,11 +806,11 @@ impl Node {
         }
         match f {
             Frame::Hello { .. } | Frame::Idle | Frame::Unknown(_) => {}
-            Frame::Ack { id, seq } => self.on_ack(now, rx.peer, &id, seq),
+            Frame::Ack { id, seq } => self.on_ack(now, rx, &id, seq),
             Frame::Reset { id, reason } => {
-                self.on_reset(now, rx.peer, &id, reason);
+                self.on_reset(now, rx, &id, reason);
                 if rx.live {
-                    self.write_frame(now, &Frame::Ack { id, seq: RESET_ACK });
+                    self.write_frame(now, rx.modem, &Frame::Ack { id, seq: RESET_ACK });
                 }
             }
             Frame::Item { id, seq, item } => self.on_item(now, rx, id, seq, item, acks),
@@ -720,16 +821,16 @@ impl Node {
     fn on_item(&mut self, now: f64, rx: &Rx, id: CircuitId, seq: u32, item: Item, acks: &mut BTreeSet<CircuitId>) {
         let Some(c) = self.circuits.get_mut(&id) else {
             if seq == 0 && matches!(item, Item::Open { .. }) {
-                self.open_arrived(now, rx.peer, id.clone(), item);
+                self.open_arrived(now, rx, id.clone(), item);
                 acks.insert(id);
             } else if rx.live {
                 // We lost the circuit (a restart, or it was broken here long ago).
-                self.write_frame(now, &Frame::Reset { id, reason: reason::GONE });
+                self.write_frame(now, rx.modem, &Frame::Reset { id, reason: reason::GONE });
             }
             return;
         };
         // A frame from a node that is not on this circuit here: ignored.
-        let Some(e) = c.end_of(rx.peer) else { return };
+        let Some(e) = c.end_of(rx.modem, rx.peer) else { return };
         // Acknowledge again whatever happens, so the sender can let go.
         acks.insert(id.clone());
         let end = &mut c.ends[e];
@@ -748,9 +849,9 @@ impl Node {
         }
     }
 
-    fn on_ack(&mut self, now: f64, peer: &str, id: &CircuitId, seq: u32) {
+    fn on_ack(&mut self, now: f64, rx: &Rx, id: &CircuitId, seq: u32) {
         let Some(c) = self.circuits.get_mut(id) else { return };
-        let Some(e) = c.end_of(peer) else { return };
+        let Some(e) = c.end_of(rx.modem, rx.peer) else { return };
         // A queue that drains is a circuit in use, also when nothing new is queued.
         c.last_activity = now;
         let end = &mut c.ends[e];
@@ -769,9 +870,10 @@ impl Node {
         }
     }
 
-    fn on_reset(&mut self, now: f64, peer: &str, id: &CircuitId, reason: u8) {
+    fn on_reset(&mut self, now: f64, rx: &Rx, id: &CircuitId, reason: u8) {
+        let peer = rx.peer;
         let Some(c) = self.circuits.get_mut(id) else { return };
-        let Some(e) = c.end_of(peer) else { return };
+        let Some(e) = c.end_of(rx.modem, peer) else { return };
         if c.ends[e].finished {
             return;
         }
@@ -780,73 +882,80 @@ impl Node {
         self.break_end(now, id, 1 - e, reason);
     }
 
-    // ---- The modem ---------------------------------------------------------
+    // ---- The modems --------------------------------------------------------
 
-    fn modem_lost(&mut self) {
-        if matches!(std::mem::replace(&mut self.radio, Radio::Down), Radio::Direct | Radio::DirectCalling { .. }) {
+    fn modem_lost(&mut self, m: usize) {
+        let port = &mut self.ports[m];
+        let was = std::mem::replace(&mut port.radio, Radio::Down);
+        port.cmds.clear();
+        port.tail = None;
+        port.modem_buf = 0;
+        if matches!(was, Radio::Direct | Radio::DirectCalling { .. }) {
             self.local = Local::None;
             self.prog("DISCONNECTED");
         }
-        self.cmds.clear();
-        self.tail = None;
-        self.modem_buf = 0;
     }
 
-    fn modem_line(&mut self, now: f64, line: String) {
+    fn modem_line(&mut self, now: f64, m: usize, line: String) {
         match host::parse_modem(&line) {
             ModemMsg::Ok => {
-                self.cmds.pop_front();
+                self.ports[m].cmds.pop_front();
             }
             ModemMsg::Wrong => {
-                if self.cmds.pop_front() == Some(true) {
-                    self.connect_refused(now);
+                if self.ports[m].cmds.pop_front() == Some(true) {
+                    self.connect_refused(now, m);
                 }
             }
             // We announce a direct call to the program ourselves, at CONNECTED.
             ModemMsg::Pending | ModemMsg::CancelPending => {}
             ModemMsg::Connected { source, destination, mode } => {
-                self.mode = mode;
-                self.connected(now, source, destination);
+                self.ports[m].mode = mode;
+                self.connected(now, m, source, destination);
             }
-            ModemMsg::Disconnected => self.disconnected(now),
-            ModemMsg::Buffer(n) => match &mut self.radio {
-                Radio::Direct => self.out.push(Out::ProgLine(line)),
-                Radio::Link(s) => {
-                    if n != self.modem_buf {
-                        s.last_activity = now;
+            ModemMsg::Disconnected => self.disconnected(now, m),
+            ModemMsg::Buffer(n) => {
+                let port = &mut self.ports[m];
+                match &mut port.radio {
+                    Radio::Direct => self.out.push(Out::ProgLine(line)),
+                    Radio::Link(s) => {
+                        if n != port.modem_buf {
+                            s.last_activity = now;
+                        }
+                        port.modem_buf = n;
                     }
-                    self.modem_buf = n;
+                    _ => {}
                 }
-                _ => {}
-            },
-            ModemMsg::Other => self.out.push(Out::ProgLine(line)),
+            }
+            // The program has one radio as far as it knows: the one for direct calls.
+            ModemMsg::Other if m == self.cfg.direct => self.out.push(Out::ProgLine(line)),
+            ModemMsg::Other => {}
         }
     }
 
     /// The modem answered WRONG to a CONNECT.
-    fn connect_refused(&mut self, now: f64) {
-        match std::mem::replace(&mut self.radio, Radio::Idle) {
-            Radio::Calling { peer } => self.call_failed(now, &peer),
+    fn connect_refused(&mut self, now: f64, m: usize) {
+        match std::mem::replace(&mut self.ports[m].radio, Radio::Idle) {
+            Radio::Calling { peer } => self.call_failed(now, m, &peer),
             Radio::DirectCalling { .. } => {
                 self.local = Local::None;
                 self.prog("DISCONNECTED");
             }
             // An incoming session came first; it stays.
-            other => self.radio = other,
+            other => self.ports[m].radio = other,
         }
     }
 
-    fn connected(&mut self, now: f64, source: String, destination: String) {
-        if matches!(self.radio, Radio::Link(_) | Radio::Direct | Radio::Down) {
+    fn connected(&mut self, now: f64, m: usize, source: String, destination: String) {
+        if matches!(self.ports[m].radio, Radio::Link(_) | Radio::Direct | Radio::Down) {
             return;
         }
         let me = self.cfg.node.clone();
-        self.direct_tail = f64::NEG_INFINITY;
-        match std::mem::replace(&mut self.radio, Radio::Idle) {
-            Radio::Calling { peer } if source == me && destination == peer => return self.start_session(now, peer),
+        self.ports[m].direct_tail = f64::NEG_INFINITY;
+        match std::mem::replace(&mut self.ports[m].radio, Radio::Idle) {
+            Radio::Calling { peer } if source == me && destination == peer => return self.start_session(now, m, peer),
             Radio::DirectCalling { source: s, target: t } if source == s && destination == t => {
-                self.radio = Radio::Direct;
-                let line = format!("CONNECTED {source} {destination} {}", self.mode);
+                self.ports[m].radio = Radio::Direct;
+                let line = format!("CONNECTED {source} {destination} {}", self.ports[m].mode);
                 return self.prog(line);
             }
             Radio::DirectCalling { .. } => {
@@ -857,63 +966,64 @@ impl Node {
             _ => {}
         }
         if destination == me {
-            self.start_session(now, source);
-        } else if self.prog_attached
+            self.start_session(now, m, source);
+        } else if m == self.cfg.direct
+            && self.prog_attached
             && self.prog_listen
             && matches!(self.local, Local::None)
             && self.prog_calls.contains(&destination)
         {
-            self.log(format!("direct session: {source} > {destination}"));
+            self.radio_log(m, format!("direct session: {source} > {destination}"));
             self.local = Local::Direct;
-            self.radio = Radio::Direct;
+            self.ports[m].radio = Radio::Direct;
             self.prog("PENDING");
-            let line = format!("CONNECTED {source} {destination} {}", self.mode);
+            let line = format!("CONNECTED {source} {destination} {}", self.ports[m].mode);
             self.prog(line);
         } else {
-            self.log(format!("{source} called {destination}: nobody here to take it"));
-            self.radio = Radio::Closing;
-            self.modem_cmd("ABORT", false);
+            self.radio_log(m, format!("{source} called {destination}: nobody here to take it"));
+            self.ports[m].radio = Radio::Closing;
+            self.modem_cmd(m, "ABORT", false);
         }
     }
 
-    fn disconnected(&mut self, now: f64) {
-        match std::mem::replace(&mut self.radio, Radio::Idle) {
-            Radio::Down => self.radio = Radio::Down,
+    fn disconnected(&mut self, now: f64, m: usize) {
+        match std::mem::replace(&mut self.ports[m].radio, Radio::Idle) {
+            Radio::Down => self.ports[m].radio = Radio::Down,
             Radio::Idle | Radio::Closing => {}
-            Radio::Calling { peer } => self.call_failed(now, &peer),
-            Radio::Link(s) => self.session_over(now, s),
+            Radio::Calling { peer } => self.call_failed(now, m, &peer),
+            Radio::Link(s) => self.session_over(now, m, s),
             Radio::DirectCalling { .. } | Radio::Direct => {
                 // The session's last bytes may still be on their way from the data port.
-                self.direct_tail = now + TAIL_S;
+                self.ports[m].direct_tail = now + TAIL_S;
                 self.local = Local::None;
                 self.prog("DISCONNECTED");
             }
         }
     }
 
-    fn call_failed(&mut self, now: f64, peer: &str) {
+    fn call_failed(&mut self, now: f64, m: usize, peer: &str) {
         let r = self.rand01();
-        let p = self.peers.entry(peer.to_string()).or_default();
+        let p = self.ports[m].peers.entry(peer.to_string()).or_default();
         p.fails += 1;
         let fails = p.fails;
         let wait = self.cfg.timers.backoff_s * f64::from(1u32 << (fails - 1).min(3)) * (1.0 + r);
         p.next_try = now + wait;
-        self.log(format!("no answer from {peer} ({fails} in a row); next call in {wait:.0} s"));
+        self.radio_log(m, format!("no answer from {peer} ({fails} in a row); next call in {wait:.0} s"));
         if fails >= self.cfg.timers.reroute_after {
-            self.reroute(now, peer);
+            self.reroute(now, m, peer, &format!("{peer} does not answer"), true);
         }
     }
 
-    fn start_session(&mut self, now: f64, peer: String) {
-        self.tail = None;
-        self.modem_buf = 0;
+    fn start_session(&mut self, now: f64, m: usize, peer: String) {
+        self.ports[m].tail = None;
+        self.ports[m].modem_buf = 0;
         for c in self.circuits.values_mut() {
-            for end in c.ends.iter_mut().filter(|e| e.is_peer(&peer)) {
+            for end in c.ends.iter_mut().filter(|e| e.is_link(m, &peer)) {
                 end.new_session();
             }
         }
-        self.log(format!("link session with {peer}"));
-        self.radio = Radio::Link(Session {
+        self.radio_log(m, format!("link session with {peer}"));
+        self.ports[m].radio = Radio::Link(Session {
             peer,
             since: now,
             hello_rx: false,
@@ -924,91 +1034,95 @@ impl Node {
             closing: None,
             aborted: false,
         });
-        self.write_frame(now, &Frame::Hello { version: PROTOCOL_VERSION, node: self.cfg.node.clone() });
+        self.write_frame(now, m, &Frame::Hello { version: PROTOCOL_VERSION, node: self.cfg.node.clone() });
     }
 
-    fn session_over(&mut self, now: f64, s: Session) {
+    fn session_over(&mut self, now: f64, m: usize, s: Session) {
         let peer = s.peer;
         // Frames of this session may still be on their way from the data port.
-        self.tail = Some(Tail { peer: peer.clone(), rx: s.rx, until: now + TAIL_S });
+        self.ports[m].tail = Some(Tail { peer: peer.clone(), rx: s.rx, until: now + TAIL_S });
         if !s.hello_rx {
-            self.log(format!("link session with {peer} ended before its HELLO"));
-            return self.call_failed(now, &peer);
+            self.radio_log(m, format!("link session with {peer} ended before its HELLO"));
+            return self.call_failed(now, m, &peer);
         }
-        self.log(format!("link session with {peer} over"));
+        self.radio_log(m, format!("link session with {peer} over"));
         // The neighbour left while we were still at it: it has something to do
         // elsewhere, or the link dropped. Calling again at once would only
         // disturb it.
         let left_us = s.closing.is_none() && now - s.last_activity < self.cfg.timers.linger_s;
         let wait = if left_us { self.cfg.timers.yield_s * (1.0 + self.rand01()) } else { 0.0 };
-        let p = self.peers.entry(peer).or_default();
+        let p = self.ports[m].peers.entry(peer).or_default();
         p.fails = 0;
         p.next_try = now + wait;
     }
 
-    fn modem_data(&mut self, now: f64, data: Vec<u8>) {
-        match &mut self.radio {
+    fn modem_data(&mut self, now: f64, m: usize, data: Vec<u8>) {
+        let port = &mut self.ports[m];
+        match &mut port.radio {
             Radio::Direct => self.out.push(Out::ProgData(data)),
             Radio::Link(s) => {
                 let peer = s.peer.clone();
                 let mut buf = std::mem::take(&mut s.rx);
                 buf.extend_from_slice(&data);
-                let ok = self.parse_frames(now, &Rx { peer: &peer, live: true }, &mut buf);
-                let Radio::Link(s) = &mut self.radio else { return };
+                let ok = self.parse_frames(now, &Rx { modem: m, peer: &peer, live: true }, &mut buf);
+                let Radio::Link(s) = &mut self.ports[m].radio else { return };
                 s.rx = buf;
                 if !ok && s.closing.is_none() {
                     s.closing = Some(now);
                     s.aborted = true;
-                    self.log(format!("{peer} does not speak our protocol; session aborted"));
-                    self.modem_cmd("ABORT", false);
+                    self.radio_log(m, format!("{peer} does not speak our protocol; session aborted"));
+                    self.modem_cmd(m, "ABORT", false);
                 }
             }
-            _ if now <= self.direct_tail => self.out.push(Out::ProgData(data)),
+            _ if now <= port.direct_tail => self.out.push(Out::ProgData(data)),
             _ => {
-                let Some(mut tail) = self.tail.take() else { return };
+                let Some(mut tail) = port.tail.take() else { return };
                 tail.rx.extend_from_slice(&data);
-                if self.parse_frames(now, &Rx { peer: &tail.peer, live: false }, &mut tail.rx) {
-                    self.tail = Some(tail);
+                if self.parse_frames(now, &Rx { modem: m, peer: &tail.peer, live: false }, &mut tail.rx) {
+                    self.ports[m].tail = Some(tail);
                 }
             }
         }
     }
 
-    fn write_frame(&mut self, now: f64, frame: &Frame) {
+    fn write_frame(&mut self, now: f64, m: usize, frame: &Frame) {
         let mut bytes = Vec::new();
         frame::encode(&mut bytes, frame);
-        self.send_bytes(now, bytes);
+        self.send_bytes(now, m, bytes);
     }
 
-    fn send_bytes(&mut self, now: f64, bytes: Vec<u8>) {
+    fn send_bytes(&mut self, now: f64, m: usize, bytes: Vec<u8>) {
         if bytes.is_empty() {
             return;
         }
-        if let Radio::Link(s) = &mut self.radio {
+        let port = &mut self.ports[m];
+        if let Radio::Link(s) = &mut port.radio {
             s.last_activity = now;
         }
-        self.modem_buf += bytes.len();
-        self.out.push(Out::ModemData(bytes));
+        port.modem_buf += bytes.len();
+        self.out.push(Out::ModemData(m, bytes));
     }
 
-    /// In a link session: write what is queued for the neighbour, as far as the
-    /// modem has room, and say so when there is nothing more.
-    fn pump(&mut self, now: f64) {
-        let Radio::Link(s) = &self.radio else { return };
+    /// In a link session on modem `m`: write what is queued for the neighbour,
+    /// as far as the modem has room, and say so when there is nothing more.
+    fn pump(&mut self, now: f64, m: usize) {
+        let port = &self.ports[m];
+        let Radio::Link(s) = &port.radio else { return };
         if s.closing.is_some() {
             return;
         }
         let peer = s.peer.clone();
+        let modem_buf = port.modem_buf;
         let mut bytes = Vec::new();
         // One item per circuit in turn, so that no circuit waits for another's bulk.
         loop {
             let mut wrote = false;
             for (id, c) in self.circuits.iter_mut() {
-                for end in c.ends.iter_mut().filter(|e| e.is_peer(&peer)) {
+                for end in c.ends.iter_mut().filter(|e| e.is_link(m, &peer)) {
                     if let Some(reason) = end.take_reset() {
                         frame::encode(&mut bytes, &Frame::Reset { id: id.clone(), reason });
                         wrote = true;
-                    } else if self.modem_buf + bytes.len() < WINDOW {
+                    } else if modem_buf + bytes.len() < WINDOW {
                         if let Some((seq, item)) = end.take_unsent() {
                             frame::encode_item(&mut bytes, id, seq, item);
                             wrote = true;
@@ -1020,8 +1134,8 @@ impl Node {
                 break;
             }
         }
-        let unsent = self.circuits.values().any(|c| c.ends.iter().any(|e| e.is_peer(&peer) && e.unsent()));
-        let Radio::Link(s) = &mut self.radio else { return };
+        let unsent = self.circuits.values().any(|c| c.ends.iter().any(|e| e.is_link(m, &peer) && e.unsent()));
+        let Radio::Link(s) = &mut self.ports[m].radio else { return };
         if !bytes.is_empty() {
             s.idle_sent = false;
         }
@@ -1029,13 +1143,14 @@ impl Node {
             frame::encode(&mut bytes, &Frame::Idle);
             s.idle_sent = true;
         }
-        self.send_bytes(now, bytes);
+        self.send_bytes(now, m, bytes);
     }
 
-    /// Decide whether the link session should end.
-    fn session_end(&mut self, now: f64) {
+    /// Decide whether the link session on modem `m` should end.
+    fn session_end(&mut self, now: f64, m: usize) {
         let t = &self.cfg.timers;
-        let Radio::Link(s) = &self.radio else { return };
+        let port = &self.ports[m];
+        let Radio::Link(s) = &port.radio else { return };
         let peer = &s.peer;
         let mut abort = false;
         let why = if let Some(at) = s.closing {
@@ -1045,14 +1160,17 @@ impl Node {
             abort = true;
             (now - s.since >= t.hello_s).then_some("no HELLO")
         } else {
-            // Elsewhere, only a neighbour that may be called now is a reason to leave.
-            let callable = |e: &End| e.peer().is_some_and(|p| self.peers.get(p).is_none_or(|s| now >= s.next_try));
+            // Only this radio's own neighbours count: traffic for a neighbour on
+            // another modem does not need this one. And of those elsewhere, only
+            // a neighbour that may be called now is a reason to leave.
+            let callable = |e: &End| e.peer().is_some_and(|p| port.peers.get(p).is_none_or(|s| now >= s.next_try));
             let pending = |here: bool| {
-                let wanted = |e: &End| e.pending() && e.is_peer(peer) == here && (here || callable(e));
+                let wanted = |e: &End| e.modem == m && e.pending() && e.is_peer(peer) == here && (here || callable(e));
                 self.circuits.values().flat_map(|c| &c.ends).any(wanted)
             };
             let done = s.idle_sent && s.peer_idle && !pending(true);
-            let wanted = matches!(self.local, Local::DirectWait { .. }) || pending(false);
+            let direct = m == self.cfg.direct && matches!(self.local, Local::DirectWait { .. });
+            let wanted = direct || pending(false);
             let quiet = now - s.last_activity;
             if done && wanted {
                 Some("traffic for another station")
@@ -1066,44 +1184,68 @@ impl Node {
         };
         let Some(why) = why else { return };
         let line = format!("ending the session with {peer}: {why}");
-        let Radio::Link(s) = &mut self.radio else { return };
+        let Radio::Link(s) = &mut self.ports[m].radio else { return };
         s.closing = Some(now);
         s.aborted = abort;
-        self.log(line);
-        self.modem_cmd(if abort { "ABORT" } else { "DISCONNECT" }, false);
+        self.radio_log(m, line);
+        self.modem_cmd(m, if abort { "ABORT" } else { "DISCONNECT" }, false);
     }
 
-    /// With the radio free: start the program's direct call, or call the
-    /// neighbour whose frames have waited longest.
-    fn schedule(&mut self, now: f64) {
-        if !matches!(self.radio, Radio::Idle) {
+    /// With the radio of modem `m` free: start the program's direct call, or
+    /// call the neighbour on this modem whose frames have waited longest.
+    fn schedule(&mut self, now: f64, m: usize) {
+        if !matches!(self.ports[m].radio, Radio::Idle) {
             return;
         }
-        if let Local::DirectWait { line, source, target, .. } = &self.local {
+        if let (true, Local::DirectWait { line, source, target, .. }) = (m == self.cfg.direct, &self.local) {
             let line = line.clone();
-            self.radio = Radio::DirectCalling { source: source.clone(), target: target.clone() };
+            self.ports[m].radio = Radio::DirectCalling { source: source.clone(), target: target.clone() };
             self.local = Local::Direct;
-            return self.modem_cmd(line, true);
+            return self.modem_cmd(m, line, true);
         }
+        let peers = &self.ports[m].peers;
         let mut best: Option<(f64, &str)> = None;
-        for end in self.circuits.values().flat_map(|c| &c.ends).filter(|e| e.pending()) {
+        for end in self.circuits.values().flat_map(|c| &c.ends).filter(|e| e.modem == m && e.pending()) {
             let Some(peer) = end.peer() else { continue };
-            let allowed = self.peers.get(peer).is_none_or(|p| now >= p.next_try);
+            let allowed = peers.get(peer).is_none_or(|p| now >= p.next_try);
             if allowed && best.is_none_or(|(t, _)| end.progress_at < t) {
                 best = Some((end.progress_at, peer));
             }
         }
         if let Some((_, peer)) = best {
             let peer = peer.to_string();
-            self.modem_cmd(format!("CONNECT {} {peer}", self.cfg.node), true);
-            self.radio = Radio::Calling { peer };
+            self.modem_cmd(m, format!("CONNECT {} {peer}", self.cfg.node), true);
+            self.ports[m].radio = Radio::Calling { peer };
+        }
+    }
+
+    /// Modem `m` has been away for a while: circuits that have not started
+    /// through its neighbours take another way, if they have one. The others
+    /// wait for it.
+    fn leave_modem(&mut self, now: f64, m: usize) {
+        let waiting = |c: &Circuit| {
+            let end = &c.ends[1];
+            (end.modem == m && !end.ever_sent && end.pending()).then(|| end.peer().map(str::to_string)).flatten()
+        };
+        let peers: BTreeSet<String> = self.circuits.values().filter_map(waiting).collect();
+        for peer in peers {
+            let why = format!("no modem for {peer}");
+            self.reroute(now, m, &peer, &why, false);
         }
     }
 
     fn timers(&mut self, now: f64) {
         let t = self.cfg.timers.clone();
-        if self.tail.as_ref().is_some_and(|tail| now > tail.until) {
-            self.tail = None;
+        for m in 0..self.ports.len() {
+            let port = &mut self.ports[m];
+            if port.tail.as_ref().is_some_and(|tail| now > tail.until) {
+                port.tail = None;
+            }
+            if !matches!(port.radio, Radio::Down) {
+                port.down_since = None;
+            } else if now - *port.down_since.get_or_insert(now) >= t.backoff_s * f64::from(t.reroute_after) {
+                self.leave_modem(now, m);
+            }
         }
         match &self.local {
             Local::Circuit { id, state: LState::Opening, since } if now - since >= t.setup_s => {

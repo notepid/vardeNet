@@ -16,6 +16,8 @@ pub enum Side {
 #[derive(Clone, Debug)]
 pub struct End {
     pub side: Side,
+    /// For a neighbour: which of this node's modems reaches it.
+    pub modem: usize,
     /// Numbered items the peer has not acknowledged; the first has number `acked`.
     out: VecDeque<Item>,
     acked: u32,
@@ -45,6 +47,7 @@ impl End {
     pub fn new(side: Side, now: f64) -> Self {
         Self {
             side,
+            modem: 0,
             out: VecDeque::new(),
             acked: 0,
             sent: 0,
@@ -65,8 +68,18 @@ impl End {
         Self { finished: true, ..Self::new(Side::Local, now) }
     }
 
+    /// The neighbour `call`, reached on modem `modem`.
+    pub fn to_peer(call: &str, modem: usize, now: f64) -> Self {
+        Self { modem, ..Self::new(Side::Peer(call.to_string()), now) }
+    }
+
     pub fn is_peer(&self, call: &str) -> bool {
         matches!(&self.side, Side::Peer(p) if p == call)
+    }
+
+    /// This end is the neighbour `call` on modem `modem`.
+    pub fn is_link(&self, modem: usize, call: &str) -> bool {
+        self.modem == modem && self.is_peer(call)
     }
 
     pub fn peer(&self) -> Option<&str> {
@@ -199,9 +212,9 @@ pub struct Circuit {
 }
 
 impl Circuit {
-    /// Which end is the node `peer`.
-    pub fn end_of(&self, peer: &str) -> Option<usize> {
-        self.ends.iter().position(|e| e.is_peer(peer))
+    /// Which end is the node `peer` on modem `modem`.
+    pub fn end_of(&self, modem: usize, peer: &str) -> Option<usize> {
+        self.ends.iter().position(|e| e.is_link(modem, peer))
     }
 
     pub fn local_end(&self) -> Option<usize> {

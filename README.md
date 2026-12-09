@@ -14,8 +14,9 @@ Winlink program -- VardeNet A ~~radio~~ VardeNet B ~~radio~~ VardeNet C -- Winli
 A session between two stations is a virtual circuit. Its bytes are cut into frames, and
 the frames move one hop at a time in short, ordinary VardeFM sessions between
 neighbouring nodes. Each node keeps a frame until the next one has confirmed it holds it.
-A relay with one radio finishes with one neighbour, then calls the next. VardeFM's own
-digipeating is not used, and VardeFM needs no changes.
+A relay with one radio finishes with one neighbour, then calls the next; a relay with
+[several radios](#several-radios) works on all of them at once. VardeFM's own digipeating
+is not used, and VardeFM needs no changes.
 
 - No limit on the number of hops.
 - Each hop has its own error correction and its own speed.
@@ -86,6 +87,43 @@ The configuration file defaults to `vardenet.toml` in the current folder. Other 
 `listen = "127.0.0.1:8400"` (the data port is one higher), `modem = "127.0.0.1:8300"`,
 and a `[timers]` table (`linger`, `setup`, `stall`, `idle`, in seconds; see the example).
 
+### Several radios
+
+A node may have several radios, each on its own VardeFM modem. Give every modem a name,
+and say which one reaches which neighbour
+(see [`examples/two-radios.toml`](examples/two-radios.toml)):
+
+```toml
+node = "LA2T-7"
+direct = "vhf"                         # the modem for direct calls
+
+[modem.vhf]
+address = "127.0.0.1:8300"
+[modem.uhf]
+address = "127.0.0.1:8310"             # data port 8311: leave a gap between modems
+
+[net.LA2TNET]
+file = "la2tnet.toml"
+modem = "vhf"                          # this net's neighbours are on this modem ...
+neighbours = { "LA3DDD-7" = "uhf" }    # ... except these
+```
+
+- The net file does not change. It is the same at every node, and which radio a node uses
+  for a neighbour is that node's own business. The two nodes of a link must of course use
+  radios on the same frequency for each other.
+- A net without `modem` uses the first modem in the file. So does `direct` when it is left
+  out. Write `direct` above the first `[table]`, or TOML reads it as a key of that table.
+- A modem that has been out of reach for 15 s is passed by: a circuit that has not yet
+  started through one of its neighbours takes its next-shortest path, if it has one.
+- Each modem holds its own link session. A relay with one radio towards each side keeps
+  both sessions up and passes frames on while it is still receiving them.
+- The node has the same call sign on every modem.
+- A circuit that arrives on another radio than the one named here is answered on the radio
+  it arrived on.
+- The Winlink program sees one modem. Only the `direct` modem listens for the program's own
+  call signs, and only its `PTT`, `BUSY` and `IAMALIVE` lines reach the program.
+- `vardenet check` prints which neighbours are on which modem.
+
 ## What the program sees
 
 VardeNet answers the same command set as VardeFM (`MYCALL`, `LISTEN`, `CONNECT`,
@@ -99,7 +137,8 @@ same replies and notifications.
 - `BUFFER n` counts the bytes the next node has not taken over yet.
 - `DISCONNECT` closes after everything written before it has been delivered. `ABORT`
   answers `DISCONNECTED` at once.
-- `PTT`, `BUSY` and `IAMALIVE` come from the modem unchanged.
+- `PTT`, `BUSY` and `IAMALIVE` come from the modem unchanged (with
+  [several radios](#several-radios), from the modem for direct calls).
 
 ### Direct calls
 
@@ -107,10 +146,13 @@ same replies and notifications.
   to the modem as it is: an ordinary VardeFM session.
 - A station that calls one of the program's call signs directly gets an ordinary session
   with the program.
-- While a direct session is up, the node cannot relay. Circuits through it wait.
+- While a direct session is up, the node cannot relay on that radio. Circuits through it
+  wait, unless both their neighbours are on other radios.
 
 ## How it behaves on the air
 
+- All of this is per radio: a node with several radios does it on each of them at the
+  same time, with that radio's neighbours.
 - A node calls the neighbour whose frames have waited longest. Both sides then send all
   they have for each other.
 - A link session stays up while there is nothing to do elsewhere, for at most `linger`
@@ -137,10 +179,16 @@ Measured with two real VardeFM modems on its simulated FM link at 20 dB CNR
 | 5 bytes over a new link session | 5.8 s | 3.1 s |
 | 4 kB one way and 6 kB back, session already up | 14.5 s | 8.9 s |
 
-The second row is about what each relay adds every time the direction of the traffic
-changes. Three or more real modems in a chain have not been measured: VardeFM's
-`sim-pair` gives host ports to its two end stations only. Whether Winlink programs'
-own timeouts accept the delay over several hops is not tested yet.
+The second row is about what each relay with one radio adds every time the direction of
+the traffic changes. A chain of one-radio nodes on real modems has not been measured:
+VardeFM's `sim-pair` gives host ports to its two end stations only.
+
+A relay with two radios sits between two such links, so that has been measured (narrow,
+same test): the circuit over two hops connected in 13.2 s, and 4 kB one way and 6 kB back
+took 23.9 s, against 14.5 s over one hop.
+
+Whether Winlink programs' own timeouts accept the delay over several hops is not tested
+yet.
 
 ## The protocol between nodes
 
@@ -164,16 +212,15 @@ Circuits are kept in memory: restarting a node breaks the circuits through it.
   node needs the net file.
 - Finding neighbours by itself. VardeFM has no beacon or broadcast frame, so this needs a
   change in the modem.
-- Several modems (radios) per node.
-- Leaving a long transfer to serve another circuit: a relay takes everything a neighbour
-  has queued before it turns to the next one.
+- Leaving a long transfer to serve another circuit: on one radio, a relay takes
+  everything a neighbour has queued before it turns to the next one.
 
 ## Development
 
 ```sh
 cargo test                                   # all tests, a few seconds
 cargo test --test fakeair -- --nocapture     # several hops on a pretend channel
-cargo test --test simpair -- --nocapture     # one hop over two real VardeFM modems
+cargo test --test simpair -- --nocapture     # real VardeFM modems: one hop, and a two-radio relay
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
@@ -183,7 +230,7 @@ simulator; on Linux that needs the ALSA headers (`libasound2-dev`). The program 
 depends only on the modem's TCP interface.
 
 - `src/node.rs`: the whole protocol as a state machine, with no sockets or clock.
-- `src/net.rs`: the TCP server for the program and the client of the modem.
+- `src/net.rs`: the TCP server for the program and the client of each modem.
 - `tests/fakeair.rs`: stands in for the modems, so several nodes run in simulated time.
 
 ## Licence

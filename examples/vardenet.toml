@@ -9,6 +9,7 @@ node = "LA2T-7"
 listen = "127.0.0.1:8400"
 
 # The VardeFM modem's command port; its data port is one higher. This is the default.
+# For a node with several radios, see two-radios.toml.
 modem = "127.0.0.1:8300"
 
 # A net. Its name is what goes after VIA:  CONNECT LA1AAA LA2T-10 VIA LA2TNET

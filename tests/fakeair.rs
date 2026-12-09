@@ -4,9 +4,13 @@
 //! `OK`/`WRONG`, `CONNECTED`, `DISCONNECTED`, `BUFFER`, a byte rate, who hears
 //! whom, calls to a busy station that fail, and sessions cut on purpose. It is
 //! not a model of the radio link itself; tests/simpair.rs uses real modems.
+//!
+//! A node may have a second modem. It is one more entry in the same lists as
+//! the stations, so that an index names a radio everywhere; `owner` says which
+//! node it belongs to.
 
 use std::collections::{BTreeMap, VecDeque};
-use vardenet::node::{In, Node, NodeConfig, Out, Timers};
+use vardenet::node::{In, Net, Node, NodeConfig, Out, Timers};
 use vardenet::topology::Topology;
 
 /// Simulated seconds per step.
@@ -26,25 +30,47 @@ enum MState {
     Session { peer: usize, queue: VecDeque<u8>, closing: bool },
 }
 
+/// What a modem tells its host.
+enum Ev {
+    Line(String),
+    Data(Vec<u8>),
+}
+
 struct Modem {
     calls: Vec<String>,
     listen: bool,
     state: MState,
-    to_host: Vec<In>,
+    to_host: Vec<Ev>,
 }
 
 impl Modem {
-    fn line(&mut self, line: impl Into<String>) {
-        self.to_host.push(In::ModemLine(line.into()));
+    fn new() -> Self {
+        Modem { calls: Vec::new(), listen: false, state: MState::Idle, to_host: Vec::new() }
     }
+
+    fn line(&mut self, line: impl Into<String>) {
+        self.to_host.push(Ev::Line(line.into()));
+    }
+}
+
+/// One net of a [`World`].
+struct NetSpec<'a> {
+    name: &'a str,
+    links: &'a [&'a str],
+    stations: &'a [(&'a str, &'a str)],
+    /// A node, and the neighbours it reaches on its second radio in this net.
+    second: &'a [(&'a str, &'a [&'a str])],
 }
 
 struct World {
     now: f64,
     names: Vec<String>,
-    /// `None`: a plain station, a modem with the test as its program.
+    /// `None`: a plain station, a modem with the test as its program; or a
+    /// node's second radio.
     nodes: Vec<Option<Node>>,
     modems: Vec<Modem>,
+    /// The station each modem belongs to, and which of its modems it is.
+    owner: Vec<(usize, usize)>,
     hears: Vec<Vec<bool>>,
     /// What each station's program has received.
     lines: Vec<Vec<String>>,
@@ -63,40 +89,104 @@ fn timers() -> Timers {
 impl World {
     /// Nodes and who hears whom come from `links`; `stations` as in a net file.
     fn new(links: &[&str], stations: &[(&str, &str)], timers: Timers) -> Self {
-        let links: Vec<String> = links.iter().map(|s| s.to_string()).collect();
-        let stations: BTreeMap<String, String> = stations.iter().map(|(s, n)| (s.to_string(), n.to_string())).collect();
-        let topology = Topology::new(&links, &stations).unwrap();
-        let names = topology.nodes().to_vec();
+        Self::build(&[NetSpec { name: NET, links, stations, second: &[] }], &[], timers)
+    }
+
+    /// One net in which some nodes reach some neighbours on a second radio.
+    fn two_radios(links: &[&str], stations: &[(&str, &str)], second: &[(&str, &[&str])], timers: Timers) -> Self {
+        Self::build(&[NetSpec { name: NET, links, stations, second }], &[], timers)
+    }
+
+    /// Every node is in the nets that name it. A node has two modems, "vhf" and
+    /// "uhf", if a net gives it neighbours on the second one, or if it is in
+    /// `direct_on_second`: its direct calls are then on "uhf". Two nodes hear
+    /// each other on the radios they use for each other.
+    fn build(specs: &[NetSpec], direct_on_second: &[&str], timers: Timers) -> Self {
+        let mut names: Vec<String> = Vec::new();
+        let mut nets = Vec::new();
+        for spec in specs {
+            let links: Vec<String> = spec.links.iter().map(|s| s.to_string()).collect();
+            let stations = spec.stations.iter().map(|(s, n)| (s.to_string(), n.to_string())).collect();
+            let topology = Topology::new(&links, &stations).unwrap();
+            for node in topology.nodes() {
+                if !names.contains(node) {
+                    names.push(node.clone());
+                }
+            }
+            nets.push(topology);
+        }
         let n = names.len();
+        let index = |name: &str| names.iter().position(|x| x == name).unwrap_or_else(|| panic!("no node {name}"));
+        // The radio `node` uses for `neighbour` in net `k`: 0 or 1.
+        let port = |k: usize, node: &str, neighbour: &str| {
+            usize::from(specs[k].second.iter().any(|(x, on)| *x == node && on.contains(&neighbour)))
+        };
+        let two = |node: &str| {
+            direct_on_second.contains(&node) || specs.iter().any(|s| s.second.iter().any(|(x, _)| *x == node))
+        };
+        // The second radios come after the nodes.
+        let mut second = BTreeMap::new();
+        let mut owner: Vec<(usize, usize)> = (0..n).map(|i| (i, 0)).collect();
+        for (i, name) in names.iter().enumerate() {
+            if two(name) {
+                second.insert(i, owner.len());
+                owner.push((i, 1));
+            }
+        }
+        let total = owner.len();
         let mut w = World {
             now: 0.0,
             nodes: Vec::new(),
-            modems: Vec::new(),
-            hears: vec![vec![false; n]; n],
-            lines: vec![Vec::new(); n],
-            data: vec![Vec::new(); n],
+            modems: (0..total).map(|_| Modem::new()).collect(),
+            hears: vec![vec![false; total]; total],
+            lines: vec![Vec::new(); total],
+            data: vec![Vec::new(); total],
             log: Vec::new(),
             sessions: 0,
             late_data: false,
-            names,
+            names: names.clone(),
+            owner,
         };
         for i in 0..n {
-            for neighbour in topology.neighbours(&w.names[i]) {
-                let j = w.names.iter().position(|x| x == neighbour).unwrap();
-                w.hears[i][j] = true;
+            let me = names[i].as_str();
+            let mut cfg = NodeConfig::single(me, Vec::new(), timers.clone());
+            if two(me) {
+                cfg.modems = vec!["vhf".to_string(), "uhf".to_string()];
+                cfg.direct = usize::from(direct_on_second.contains(&me));
             }
-            let cfg = NodeConfig {
-                node: w.names[i].clone(),
-                nets: vec![(NET.to_string(), topology.clone())],
-                timers: timers.clone(),
-            };
+            for (k, topology) in nets.iter().enumerate().filter(|(_, t)| t.has_node(me)) {
+                let mut net = Net::new(specs[k].name, topology.clone());
+                for neighbour in topology.neighbours(me) {
+                    let j = index(neighbour);
+                    let mine = if port(k, me, neighbour) == 1 { second[&i] } else { i };
+                    let theirs = if port(k, neighbour, me) == 1 { second[&j] } else { j };
+                    w.hears[mine][theirs] = true;
+                    if port(k, me, neighbour) == 1 {
+                        net.neighbours.insert(neighbour.to_string(), 1);
+                    }
+                }
+                cfg.nets.push(net);
+            }
+            let ports = cfg.modems.len();
             let mut node = Node::new(cfg, 1000 * (i as u32 + 1) + 7);
-            node.input(0.0, In::ModemUp);
+            for m in 0..ports {
+                node.input(0.0, In::ModemUp(m));
+            }
             w.nodes.push(Some(node));
-            w.modems.push(Modem { calls: Vec::new(), listen: false, state: MState::Idle, to_host: Vec::new() });
+        }
+        for name in &names[..] {
+            if two(name) {
+                w.names.push(format!("{name}/uhf"));
+                w.nodes.push(None);
+            }
         }
         w.settle();
         w
+    }
+
+    /// The second radio of node `i`.
+    fn uhf(&self, i: usize) -> usize {
+        self.owner.iter().position(|&o| o == (i, 1)).unwrap_or_else(|| panic!("{} has one radio", self.names[i]))
     }
 
     /// A station that is not a VardeNet node. Returns its index.
@@ -104,7 +194,8 @@ impl World {
         let i = self.names.len();
         self.names.push(call.to_string());
         self.nodes.push(None);
-        self.modems.push(Modem { calls: Vec::new(), listen: false, state: MState::Idle, to_host: Vec::new() });
+        self.modems.push(Modem::new());
+        self.owner.push((i, 0));
         self.lines.push(Vec::new());
         self.data.push(Vec::new());
         for row in &mut self.hears {
@@ -254,9 +345,9 @@ impl World {
             if closing && left == 0 && !moved.is_empty() && self.late_data {
                 // The two sockets are not ordered: DISCONNECTED overtakes the last bytes.
                 self.end_session(i);
-                self.modems[peer].to_host.push(In::ModemData(moved));
+                self.modems[peer].to_host.push(Ev::Data(moved));
             } else if !moved.is_empty() {
-                self.modems[peer].to_host.push(In::ModemData(moved));
+                self.modems[peer].to_host.push(Ev::Data(moved));
                 self.modems[i].line(format!("BUFFER {left}"));
             } else if closing {
                 // Everything we queued has arrived. What the other side still
@@ -276,23 +367,25 @@ impl World {
                 let outs = self.nodes[i].as_mut().map_or_else(Vec::new, Node::take_output);
                 for out in outs {
                     any = true;
+                    let radio = |m: usize| if m == 0 { i } else { self.uhf(i) };
                     match out {
-                        Out::ModemLine(line) => self.modem_line(i, &line),
-                        Out::ModemData(data) => self.modem_data(i, &data),
+                        Out::ModemLine(m, line) => self.modem_line(radio(m), &line),
+                        Out::ModemData(m, data) => self.modem_data(radio(m), &data),
                         Out::ProgLine(line) => self.lines[i].push(line),
                         Out::ProgData(data) => self.data[i].extend(data),
                         Out::Log(line) => self.log.push(format!("{:8.1} {}: {line}", self.now, self.names[i])),
                     }
                 }
             }
-            for i in 0..self.nodes.len() {
+            for i in 0..self.modems.len() {
+                let (station, m) = self.owner[i];
                 for event in std::mem::take(&mut self.modems[i].to_host) {
                     any = true;
-                    match (&mut self.nodes[i], event) {
-                        (Some(node), event) => node.input(self.now, event),
-                        (None, In::ModemLine(line)) => self.lines[i].push(line),
-                        (None, In::ModemData(data)) => self.data[i].extend(data),
-                        (None, _) => {}
+                    match (&mut self.nodes[station], event) {
+                        (Some(node), Ev::Line(line)) => node.input(self.now, In::ModemLine(m, line)),
+                        (Some(node), Ev::Data(data)) => node.input(self.now, In::ModemData(m, data)),
+                        (None, Ev::Line(line)) => self.lines[i].push(line),
+                        (None, Ev::Data(data)) => self.data[i].extend(data),
                     }
                 }
             }
@@ -416,8 +509,14 @@ fn connect(w: &mut World, last: usize) {
 fn transfer_in_turns(n: usize, late_data: bool) -> usize {
     let mut w = chain(n, timers());
     w.late_data = late_data;
+    turns(&mut w, n).0
+}
+
+/// Four blocks each way in turns between the ends of a chain of `n` nodes.
+/// Returns the sessions it took and the seconds, setup not counted.
+fn turns(w: &mut World, n: usize) -> (usize, f64) {
     let last = n - 1;
-    connect(&mut w, last);
+    connect(w, last);
     let setup_s = w.now;
 
     let (mut sent_a, mut sent_z) = (Vec::new(), Vec::new());
@@ -449,7 +548,7 @@ fn transfer_in_turns(n: usize, late_data: bool) -> usize {
         "{n} nodes: connected after {setup_s:.0} s, 2 x 20 kB in 8 turns took {transfer_s:.0} s, {} sessions",
         w.sessions
     );
-    w.sessions
+    (w.sessions, transfer_s)
 }
 
 #[test]
@@ -807,12 +906,301 @@ fn the_modem_connection_comes_back() {
     connect(&mut w, 1);
     // The first node loses its modem: the radio session is gone with it.
     w.drop_session(0);
-    w.nodes[0].as_mut().unwrap().input(w.now, In::ModemDown);
+    w.nodes[0].as_mut().unwrap().input(w.now, In::ModemDown(0));
     w.settle();
     w.run(5.0);
-    w.nodes[0].as_mut().unwrap().input(w.now, In::ModemUp);
+    w.nodes[0].as_mut().unwrap().input(w.now, In::ModemUp(0));
     w.settle();
     assert_eq!(w.modems[0].calls, ["LA1AA-7", "LA1AA"], "the call signs are set again");
     w.send(0, b"after the break");
     w.run_until(120.0, "data after the modem came back", |w| w.data[1] == b"after the break");
+}
+
+// ---- Several modems per node --------------------------------------------------
+
+/// The chain LA1AA-7 - LA2BB-7 - LA3CC-7, where the relay reaches LA3CC-7 on its
+/// second radio. LA1AA is at the first node and LA9ZZ at the last.
+fn chain_with_two_radio_relay(timers: Timers) -> World {
+    let link = CALLS[..3].join(" - ");
+    let stations = [("LA1AA", CALLS[0]), ("LA9ZZ", CALLS[2])];
+    let mut w = World::two_radios(&[&link], &stations, &[(CALLS[1], &[CALLS[2]])], timers);
+    w.program(0, "LA1AA");
+    w.program(2, "LA9ZZ");
+    w
+}
+
+/// A relay with a radio for each side keeps both sessions: the whole exchange
+/// takes two, where a relay with one radio changes sides again and again.
+#[test]
+fn a_relay_with_two_radios_keeps_both_sessions() {
+    let (one_radio, one_radio_s) = turns(&mut chain(3, timers()), 3);
+    let mut w = chain_with_two_radio_relay(timers());
+    let uhf = w.uhf(1);
+    assert_eq!(w.modems[1].calls, ["LA2BB-7"]);
+    assert_eq!(w.modems[uhf].calls, ["LA2BB-7"]);
+    let (sessions, s) = turns(&mut w, 3);
+    assert_eq!(sessions, 2, "one session per hop for the whole exchange\n{}", w.log.join("\n"));
+    assert!(one_radio > 2 * sessions, "one radio took {one_radio} sessions");
+    assert!(s < one_radio_s, "{s:.0} s with two radios, {one_radio_s:.0} s with one");
+    let relay = |text: &str| w.log.iter().any(|l| l.contains(&format!("LA2BB-7: {text}")));
+    assert!(relay("[vhf] link session with LA1AA-7") && relay("[uhf] link session with LA3CC-7"));
+    assert!(!relay("[vhf] link session with LA3CC-7") && !relay("[uhf] link session with LA1AA-7"));
+}
+
+/// Both of the relay's radios are in a session at the same time.
+#[test]
+fn both_radios_of_a_relay_work_at_once() {
+    let mut w = chain_with_two_radio_relay(timers());
+    let uhf = w.uhf(1);
+    connect(&mut w, 2);
+    let (a, z) = (payload(20_000, 1), payload(20_000, 2));
+    w.send(0, &a);
+    w.send(2, &z);
+    let (mut both, mut steps) = (0, 0);
+    while w.data[2].len() < a.len() || w.data[0].len() < z.len() {
+        w.step();
+        steps += 1;
+        let busy = |i: usize| matches!(w.modems[i].state, MState::Session { .. });
+        both += usize::from(busy(1) && busy(uhf));
+        assert!(w.now < 1000.0, "transfer did not finish\n{}", w.log.join("\n"));
+    }
+    assert!(both * 10 > steps * 9, "both radios were busy in only {both} of {steps} steps");
+    assert_eq!((&w.data[2], &w.data[0]), (&a, &z));
+    assert_eq!(w.sessions, 2);
+}
+
+/// One modem is lost: the other radio goes on, and the lost one takes up its
+/// neighbours again when it is back.
+#[test]
+fn one_of_two_modems_goes_away() {
+    let mut w = chain_with_two_radio_relay(timers());
+    let uhf = w.uhf(1);
+    connect(&mut w, 2);
+    w.drop_session(uhf);
+    w.nodes[1].as_mut().unwrap().input(w.now, In::ModemDown(1));
+    w.modems[uhf].calls.clear();
+    w.settle();
+    // The relay still takes over what LA1AA sends.
+    let block = payload(3000, 4);
+    w.send(0, &block);
+    w.run_until(120.0, "the relay holds the block", |w| {
+        w.lines[0].iter().rev().find(|l| l.starts_with("BUFFER")).unwrap() == "BUFFER 0"
+    });
+    assert!(w.data[2].is_empty());
+    assert!(matches!(w.modems[uhf].state, MState::Idle), "nothing is sent to a modem that is not there");
+    w.nodes[1].as_mut().unwrap().input(w.now, In::ModemUp(1));
+    w.settle();
+    assert_eq!(w.modems[uhf].calls, ["LA2BB-7"], "the call sign is set again");
+    w.run_until(120.0, "the block arrives", |w| w.data[2] == block);
+    assert!(!w.has(0, "DISCONNECTED") && !w.has(2, "DISCONNECTED"));
+}
+
+/// Direct calls have their own modem. It alone answers to the program's call
+/// signs, and a direct session on it does not stop the other radio's relaying.
+#[test]
+fn direct_calls_on_their_own_radio() {
+    let link = CALLS[..3].join(" - ");
+    let stations = [("LA1AA", CALLS[0]), ("LA9ZZ", CALLS[2])];
+    let spec = NetSpec { name: NET, links: &[&link], stations: &stations, second: &[] };
+    let mut w = World::build(&[spec], &[CALLS[1]], timers());
+    let uhf = w.uhf(1);
+    w.program(0, "LA1AA");
+    w.program(2, "LA9ZZ");
+    w.program(1, "LA2BB");
+    assert_eq!(w.modems[1].calls, ["LA2BB-7"], "the net's radio listens for the node only");
+    assert_eq!(w.modems[uhf].calls, ["LA2BB-7", "LA2BB"]);
+    let on_uhf = w.add_plain("LA7PP", &[uhf]);
+    let on_vhf = w.add_plain("LA8QQ", &[1]);
+
+    // Out, on the second radio.
+    w.command(1, "CONNECT LA2BB LA7PP");
+    w.run_until(30.0, "direct session up", |w| w.has(1, "CONNECTED LA2BB LA7PP NARROW"));
+    assert!(w.has(on_uhf, "CONNECTED LA2BB LA7PP NARROW"));
+    assert!(matches!(w.modems[1].state, MState::Idle));
+
+    // Meanwhile the first radio relays a circuit.
+    connect(&mut w, 2);
+    let block = payload(4000, 6);
+    w.send(0, &block);
+    w.send(1, b"to the direct station");
+    w.run_until(600.0, "relayed during the direct session", |w| w.data[2] == block);
+    w.run_until(60.0, "direct data", |w| w.data[on_uhf] == b"to the direct station");
+    assert!(!w.has(1, "DISCONNECTED"), "the direct session is still up");
+
+    // Only the direct radio's own lines reach the program.
+    for (m, line) in [(0, "PTT ON"), (1, "PTT OFF"), (0, "IAMALIVE"), (1, "BUSY ON")] {
+        w.nodes[1].as_mut().unwrap().input(w.now, In::ModemLine(m, line.to_string()));
+    }
+    w.settle();
+    assert!(w.has(1, "PTT OFF") && w.has(1, "BUSY ON"));
+    assert!(!w.has(1, "PTT ON") && !w.has(1, "IAMALIVE"));
+
+    w.command(1, "DISCONNECT");
+    w.run_until(30.0, "direct session down", |w| w.has(1, "DISCONNECTED") && w.has(on_uhf, "DISCONNECTED"));
+
+    // In: the program's call sign answers on the direct radio, not on the other.
+    w.lines[1].clear();
+    w.prog(on_vhf, "CONNECT LA8QQ LA2BB");
+    w.prog(on_uhf, "CONNECT LA7PP LA2BB");
+    w.run_until(30.0, "incoming direct session", |w| w.has(1, "CONNECTED LA7PP LA2BB NARROW"));
+    w.run_until(30.0, "no answer on the net's radio", |w| w.has(on_vhf, "DISCONNECTED"));
+    assert!(!w.lines[on_vhf].iter().any(|l| l.starts_with("CONNECTED")));
+    assert_eq!(w.lines[1].iter().filter(|l| l.starts_with("CONNECTED")).count(), 1);
+
+    // Modems that come back get the call signs that are theirs.
+    w.drop_session(1);
+    w.drop_session(uhf);
+    for m in [0, 1] {
+        w.nodes[1].as_mut().unwrap().input(w.now, In::ModemDown(m));
+        w.nodes[1].as_mut().unwrap().input(w.now, In::ModemUp(m));
+    }
+    w.settle();
+    assert_eq!(w.modems[1].calls, ["LA2BB-7"]);
+    assert_eq!(w.modems[uhf].calls, ["LA2BB-7", "LA2BB"]);
+}
+
+/// Two nets share the hop LA2BB-7 - LA3CC-7, each on its own radio. A circuit
+/// stays on its net's radio, and a session lost on one does not touch the other.
+#[test]
+fn one_neighbour_on_two_radios_in_two_nets() {
+    let one = NetSpec {
+        name: "NETONE",
+        links: &["LA1AA-7 - LA2BB-7 - LA3CC-7"],
+        stations: &[("LA1AA", "LA1AA-7"), ("LA3CC", "LA3CC-7")],
+        second: &[],
+    };
+    let two = NetSpec {
+        name: "NETTWO",
+        links: &["LA4DD-7 - LA2BB-7 - LA3CC-7 - LA5EE-7"],
+        stations: &[("LA4DD", "LA4DD-7"), ("LA5EE", "LA5EE-7")],
+        second: &[("LA2BB-7", &["LA3CC-7"]), ("LA3CC-7", &["LA2BB-7"])],
+    };
+    let mut w = World::build(&[one, two], &[], timers());
+    let i = |w: &World, call: &str| w.index(&format!("{call}-7"));
+    let (a, b, c, d, e) = (i(&w, "LA1AA"), i(&w, "LA2BB"), i(&w, "LA3CC"), i(&w, "LA4DD"), i(&w, "LA5EE"));
+    for (station, call) in [(a, "LA1AA"), (c, "LA3CC"), (d, "LA4DD"), (e, "LA5EE")] {
+        w.program(station, call);
+    }
+    w.command(a, "CONNECT LA1AA LA3CC VIA NETONE");
+    w.command(d, "CONNECT LA4DD LA5EE VIA NETTWO");
+    w.run_until(600.0, "both circuits connected", |w| {
+        w.has(a, "CONNECTED LA1AA LA3CC NARROW") && w.has(d, "CONNECTED LA4DD LA5EE NARROW")
+    });
+    let blocks: Vec<Vec<u8>> = (0..4).map(|k| payload(12_000, 70 + k)).collect();
+    for (station, block) in [a, c, d, e].into_iter().zip(&blocks) {
+        w.send(station, block);
+    }
+    // The first radio's session between the two nodes drops again and again.
+    let mut cuts = 0;
+    let arrived = |w: &World| [(c, 0), (a, 1), (e, 2), (d, 3)].iter().all(|&(s, k)| w.data[s].len() == blocks[k].len());
+    while !arrived(&w) {
+        w.run(9.1);
+        if cuts < 6 && matches!(w.modems[b].state, MState::Session { peer, .. } if peer == c) && w.drop_session(b) {
+            cuts += 1;
+        }
+        assert!(w.now < 4000.0, "transfer did not finish\n{}", w.log.join("\n"));
+    }
+    assert!(cuts >= 3, "only {cuts} sessions were cut");
+    assert_eq!((&w.data[c], &w.data[a]), (&blocks[0], &blocks[1]));
+    assert_eq!((&w.data[e], &w.data[d]), (&blocks[2], &blocks[3]));
+    let relay = |text: &str| w.log.iter().any(|l| l.contains(&format!("LA2BB-7: {text}")));
+    assert!(relay("[vhf] link session with LA3CC-7") && relay("[uhf] link session with LA3CC-7"));
+    let dropped = w.log.iter().filter(|l| l.contains("LA2BB-7: [uhf] link session with LA3CC-7")).count();
+    assert!(dropped <= 2, "the second radio's session was not cut, yet it started {dropped} times");
+    w.command(a, "DISCONNECT");
+    w.command(d, "DISCONNECT");
+    w.run_until(600.0, "all disconnected", |w| [a, c, d, e].iter().all(|&s| w.count(s, "DISCONNECTED") == 1));
+    w.run_until(120.0, "circuits gone", |w| w.circuits() == 0);
+}
+
+/// The map says a neighbour is on one radio, and it calls on the other: the
+/// circuit is answered where it came in.
+#[test]
+fn a_circuit_is_answered_on_the_radio_it_came_in_on() {
+    let stations = [("LA1AA", CALLS[0]), ("LA9ZZ", CALLS[1])];
+    let link = CALLS[..2].join(" - ");
+    // LA2BB-7 believes it reaches LA1AA-7 on its second radio.
+    let mut w = World::two_radios(&[&link], &stations, &[(CALLS[1], &[CALLS[0]])], timers());
+    let uhf = w.uhf(1);
+    w.cut(0, uhf);
+    w.join(0, 1);
+    w.program(0, "LA1AA");
+    w.program(1, "LA9ZZ");
+    connect(&mut w, 1);
+    w.send(0, b"out");
+    w.send(1, b"back");
+    w.run_until(120.0, "data both ways", |w| w.data[1] == b"out" && w.data[0] == b"back");
+    // Also after the session has ended, when the called side has to call.
+    w.run(40.0);
+    assert!(w.modems.iter().all(|m| matches!(m.state, MState::Idle)));
+    w.send(1, b"later");
+    w.run_until(120.0, "data after a pause", |w| w.data[0].ends_with(b"later"));
+    assert!(!w.log.iter().any(|l| l.contains("[uhf] link session")));
+}
+
+/// The next-shortest path may leave on the other radio.
+#[test]
+fn another_path_on_the_other_radio() {
+    let mut w = World::two_radios(
+        &["LA1AA-7 - LA2BB-7 - LA4DD-7", "LA1AA-7 - LA3CC-7 - LA4DD-7"],
+        &[("LA1AA", "LA1AA-7"), ("LA9ZZ", "LA4DD-7")],
+        &[("LA1AA-7", &["LA3CC-7"])],
+        Timers { setup_s: 300.0, ..timers() },
+    );
+    let (a, b, d) = (w.index("LA1AA-7"), w.index("LA2BB-7"), w.index("LA4DD-7"));
+    w.program(a, "LA1AA");
+    w.program(d, "LA9ZZ");
+    // LA2BB-7 is switched off.
+    w.cut(a, b);
+    w.cut(b, d);
+    w.command(a, &format!("CONNECT LA1AA LA9ZZ VIA {NET}"));
+    w.run_until(300.0, "connected the other way", |w| {
+        w.has(a, "CONNECTED LA1AA LA9ZZ NARROW") && w.has(d, "CONNECTED LA1AA LA9ZZ NARROW")
+    });
+    assert!(w.log.iter().any(|l| l.contains("LA1AA-7: [uhf] link session with LA3CC-7")), "{}", w.log.join("\n"));
+    w.send(d, b"hello");
+    w.run_until(300.0, "data back", |w| w.data[a] == b"hello");
+}
+
+/// A modem that is not connected is passed by, when there is another way.
+#[test]
+fn another_path_when_a_modem_is_away() {
+    let mut w = World::two_radios(
+        &["LA1AA-7 - LA2BB-7 - LA4DD-7", "LA1AA-7 - LA3CC-7 - LA4DD-7"],
+        &[("LA1AA", "LA1AA-7"), ("LA9ZZ", "LA4DD-7")],
+        &[("LA1AA-7", &["LA3CC-7"])],
+        timers(),
+    );
+    let (a, d) = (w.index("LA1AA-7"), w.index("LA4DD-7"));
+    w.program(a, "LA1AA");
+    w.program(d, "LA9ZZ");
+    // The radio towards LA2BB-7, the first choice, has lost its modem.
+    w.nodes[a].as_mut().unwrap().input(w.now, In::ModemDown(0));
+    w.command(a, &format!("CONNECT LA1AA LA9ZZ VIA {NET}"));
+    w.run(10.0);
+    assert!(!w.log.iter().any(|l| l.contains("trying")), "a modem may be away for a moment");
+    w.run_until(60.0, "connected the other way", |w| w.has(a, "CONNECTED LA1AA LA9ZZ NARROW"));
+    assert!(w.log.iter().any(|l| l.contains("no modem for LA2BB-7, trying LA3CC-7")), "{}", w.log.join("\n"));
+}
+
+/// With no other way, the circuit waits for the modem.
+#[test]
+fn a_circuit_waits_for_the_only_modem_that_leads_on() {
+    let mut w = chain_with_two_radio_relay(timers());
+    w.nodes[1].as_mut().unwrap().input(w.now, In::ModemDown(1));
+    w.command(0, &format!("CONNECT LA1AA LA9ZZ VIA {NET}"));
+    w.run(60.0);
+    assert!(!w.has(0, "DISCONNECTED") && w.circuits() == 2, "{}", w.log.join("\n"));
+    w.nodes[1].as_mut().unwrap().input(w.now, In::ModemUp(1));
+    w.settle();
+    w.run_until(30.0, "connected when the modem is back", |w| w.has(0, "CONNECTED LA1AA LA9ZZ NARROW"));
+}
+
+#[test]
+#[should_panic(expected = "names modem 1")]
+fn a_modem_that_is_not_there() {
+    let topology = Topology::new(&["LA1AA-7 - LA2BB-7".to_string()], &BTreeMap::new()).unwrap();
+    let mut net = Net::new(NET, topology);
+    net.neighbours.insert("LA2BB-7".to_string(), 1);
+    Node::new(NodeConfig::single("LA1AA-7", vec![net], timers()), 1);
 }
